@@ -130,30 +130,45 @@ for its leased address.
 Use the Network Manager's **Resolve a hostname** action to query the DNS server
 supplied by DHCP, or **Fetch an HTTP page** to issue a GET request (port 80 is
 pre-filled). HTTP displays the status and a sanitized response preview. The
-reusable interfaces are `dns_resolve_ipv4()` in `src/net/dns.h` and `http_get()`
-in `src/net/http.h`; HTTP writes the response body into a caller-owned buffer
-and reports status, body length, and content type. The resolver has a small TTL
-cache. HTTP supports Content-Length, chunked, and close-delimited response
-bodies, subject to the fixed memory limits. These APIs are intended as the
-transport foundation for a future package manager, which can persist downloads
-through the VFS. HTTPS/TLS, certificate validation, redirects, and concurrent
+reusable interfaces are `dns_resolve_ipv4()` in `src/net/dns.h`, `http_get()`,
+and `http_request()` in `src/net/http.h`. HTTP writes response bodies into
+caller-owned bounded buffers and reports status, body length, and content type.
+Requests support GET, POST, PUT, DELETE, caller-supplied headers, and bounded
+streamed request bodies. The resolver has a small TTL cache. HTTP supports
+Content-Length, chunked, and close-delimited response bodies, subject to fixed
+memory limits. HTTPS/TLS, certificate validation, redirects, and concurrent
 transfers are not implemented.
 
-authentication are not implemented yet. The repository uses plain HTTP, so do
 Run `pkg` to open the full-screen package manager, or `pkg list` for a shell
-catalog listing. The manager retrieves and validates catalog and manifest
-metadata, supports local favorites, downloads package chunks, verifies the
-manifest SHA-256, validates the PrismOS app header, installs app files under
-`/PKGS`, and can uninstall packages it installed. Package downloads are capped
-at 64 KiB to fit current OS loader and memory limits. Favorites and installed
-package records are stored on the mounted drive. Start the server in
+catalog listing. The manager validates catalog and manifest metadata, downloads
+package chunks, verifies the manifest SHA-256, validates the PrismOS app header,
+installs apps as `/APPS/<ID>.APP`, and can uninstall packages it installed.
+Package downloads and uploads are capped at 64 KiB to fit current OS loader and
+storage limits. Transfers use bounded buffers; downloads are written
+incrementally to the mounted drive. FAT 8.3 filenames limit installable IDs to
+eight characters without dots; packages with other IDs cannot be installed.
+Package-manager repository settings, installed-package records, and local
+favorites are stored under `/DATA` (legacy root-level settings are migrated).
+
+The repository host and port default to `10.0.2.2:8080` for QEMU. Press C in
+the package manager to enter a different hostname/address and HTTP port; for
+WSL, enter the Windows host address reachable from the Ubuntu guest. The setting
+is saved on the mounted drive and used for repository requests. The defaults can
+also be changed in `src/apps/package_manager_config.h`. Start the server in
 `backendapi/` with `dotnet run --urls http://0.0.0.0:8080`, then boot with
-`make run`; QEMU's guest reaches the host at `10.0.2.2`. In the UI, use
-Up/Down to select, Enter for details, I to install, U twice to uninstall, F to
-favorite, R to refresh, and Esc/Q to exit. The repository uses plain HTTP and
-does not authenticate packages: SHA-256 detects transfer mismatches but does
-not prove who published a package. Only install software from a repository you
-trust.
+`make run`. Changing the configured repository clears the current in-memory
+sign-in so a token is never sent to a different server.
+
+Press A to open account actions. Registration, sign-in, remote favorites, own
+releases, description editing, and public/account download statistics are
+available there. Press P to upload a release and B to add the selected package
+version to account favorites; local favorites remain available with F.
+Authentication credentials are held only in RAM and sent on authenticated operations and
+attributed chunk downloads. The repository currently uses unencrypted HTTP, so
+credentials and tokens are exposed to anyone able to observe the network. The
+UI warns before sign-in or registration; use only a trusted development
+network. SHA-256 detects transfer mismatches but does not prove who published a
+package. Only install software from a repository you trust.
 
 The TCP diagnostic is a single outbound client connection: `net tcp connect
 <IPv4> <port>`, `net tcp send <text>`, `net tcp read`, and `net tcp close`.
@@ -274,17 +289,59 @@ This uses the same subset language as `prismcc` and compiles directly on the Pri
 
 ### PrismCC driver modules
 
-The in-OS compiler can also create PrismCC driver packages. A driver source defines `int driver_init()`, `void driver_poll()`, `void driver_shutdown()`, and `int main()`. Use `driver-start` to run the lifecycle callbacks as a resident service, `driver-list` to inspect active drivers, and `driver-stop <id>` to request shutdown. `driver-run` remains available for synchronous foreground execution through `main()`.
+The in-OS compiler can also create PrismCC driver packages. A driver source defines `int driver_init()`, `void driver_poll()`, `void driver_shutdown()`, and `int main()`. Use `driver start` to run the lifecycle callbacks as a resident service, `driver list` to inspect active drivers, and `driver stop <id>` to request shutdown. `driver run` executes synchronously in the foreground through `main()`.
 
 ```text
 mkdir /DRIVERS
 cc /SERDRV.C /DRIVERS/SERIAL.PDR
-driver-start /DRIVERS/SERIAL.PDR
-driver-list
-driver-stop 1
+driver start /DRIVERS/SERIAL.PDR
+driver list
+driver stop 1
 ```
 
-PrismCC drivers now execute in ring 3 under a separate user page directory. The BCVM interpreter and package image are user-mapped; kernel pages remain supervisor-only. Hardware, console, and per-driver state access goes through validated `int 0x80` services. User-mode CPU faults terminate the driver and the kernel cleans up its PCI and DMA resources. Direct port instructions and unsupported app-only bytecode services are denied. Resident drivers are round-robin time-sliced from the 100 Hz PIT tick; the timer requests a yield that the BCVM checks at most every 128 bytecode instructions, with a 5,000-instruction slice ceiling. Each driver has its own VM and hardware-resource context. A resident driver that polls `driver_should_stop()` will be shut down when Esc is pressed; `driver-stop` is also available. Any resident PrismCC driver may export `int driver_service(int operation, int argument0, int argument1)` for synchronous app calls through `driver_service_call(driverId, operation, argument0, argument1)`; `driver_service_find(serviceType)` can auto-detect a compatible running driver. Driver-only built-ins provide COM1 serial read/write, COM1 I/O, checked kernel-registered MMIO access, PCI discovery and exclusive claiming, bounds-checked I/O and mapped MMIO BAR access, contiguous DMA buffers, persistent integer state slots, and queued legacy PCI IRQ events. A driver subscribes with `driver_pci_subscribe_irq()`, reads events with `driver_irq_read()`, services the device, then calls `driver_irq_ack()` to unmask its PIC line. Interrupt handlers only enqueue events; no driver code runs in interrupt context. Scheduling is preemptive at BCVM instruction boundaries on this single CPU, not parallel; foreground `driver-run` remains synchronous. MSI/MSI-X and APIC interrupt routing are not supported. Existing `.PDR` packages must be recompiled with the in-OS `cc` command to use resident callbacks and the optional service ABI. The PrismOS FAT32 volume uses 8.3 names, so driver packages use the `.PDR` suffix. See [PRISMCC_COMPILER_FEATURES.md](PRISMCC_COMPILER_FEATURES.md), [examples/serdrv.c](examples/serdrv.c), and [examples/pci_probe_prismcc.c](examples/pci_probe_prismcc.c) for the ABI and samples; copy a source file to the PrismOS volume before compiling it. The standalone `make prismcc` host compiler remains the small app-only compiler; compile driver packages and service-using apps with PrismOS's `cc` command.
+`driver list` reports each resident driver's ID, lifecycle state, and package path; it prints `No resident drivers.` when none are active.
+
+PrismCC drivers now execute in ring 3 under a separate user page directory. The BCVM interpreter and package image are user-mapped; kernel pages remain supervisor-only. Hardware, console, and per-driver state access goes through validated `int 0x80` services. User-mode CPU faults terminate the driver and the kernel cleans up its PCI and DMA resources. Direct port instructions and unsupported app-only bytecode services are denied. Resident drivers are round-robin time-sliced from the 100 Hz PIT tick; the timer requests a yield that the BCVM checks at most every 128 bytecode instructions, with a 5,000-instruction slice ceiling. Each driver has its own VM and hardware-resource context. A resident driver that polls `driver_should_stop()` will be shut down when Esc is pressed; `driver stop` is also available. Any resident PrismCC driver may export `int driver_service(int operation, int argument0, int argument1)` for synchronous app calls through `driver_service_call(driverId, operation, argument0, argument1)`; `driver_service_find(serviceType)` can auto-detect a compatible running driver. Driver-only built-ins provide COM1 serial read/write, COM1 I/O, checked kernel-registered MMIO access, PCI discovery and exclusive claiming, bounds-checked I/O and mapped MMIO BAR access, contiguous DMA buffers, persistent integer state slots, and queued legacy PCI IRQ events. A driver subscribes with `driver_pci_subscribe_irq()`, reads events with `driver_irq_read()`, services the device, then calls `driver_irq_ack()` to unmask its PIC line. Interrupt handlers only enqueue events; no driver code runs in interrupt context. Scheduling is preemptive at BCVM instruction boundaries on this single CPU, not parallel; foreground `driver run` remains synchronous. MSI/MSI-X and APIC interrupt routing are not supported. Existing `.PDR` packages must be recompiled with the in-OS `cc` command to use resident callbacks and the optional service ABI. The PrismOS FAT32 volume uses 8.3 names, so driver packages use the `.PDR` suffix. See [PRISMCC_COMPILER_FEATURES.md](PRISMCC_COMPILER_FEATURES.md), [examples/serdrv.c](examples/serdrv.c), and [examples/pci_probe_prismcc.c](examples/pci_probe_prismcc.c) for the ABI and samples; copy a source file to the PrismOS volume before compiling it. The standalone `make prismcc` host compiler remains the small app-only compiler; compile driver packages and service-using apps with PrismOS's `cc` command.
+
+### Driver development roadmap
+
+The goal is to make the full driver authoring loop possible inside PrismOS: edit source on the PrismOS volume, compile it with the in-OS `cc`, install and bind it to a device, and debug it with OS-provided status and logs. The stages below are ordered so diagnostics and stable interfaces arrive before adding more hardware access.
+
+#### 1. In-OS development loop and diagnostics
+
+- [x] Make `driver list` identify each resident package as well as its ID and state.
+- [ ] Add per-driver diagnostic output and actionable failure reasons for load, initialization, runtime, and shutdown failures.
+- [ ] Make the IDE explicitly support building `.PDR` packages and show compiler diagnostics at the source location.
+- [ ] Provide a small, versioned driver SDK and in-OS examples for supported device APIs.
+
+#### 2. Package metadata and device management
+
+- [ ] Define a versioned driver package manifest with a driver name, ABI version, supported device IDs, and required capabilities.
+- [ ] Add a kernel-owned device registry and bind matching drivers automatically instead of requiring users to choose a package path.
+- [ ] Report device identity, bound driver, resource ownership, and bind failures through shell commands.
+- [ ] Add safe unload/reload behavior and explicit dependency handling.
+
+#### 3. Useful, reusable device APIs
+
+- [ ] Replace device-specific examples as the only integration pattern with documented subsystem APIs for device discovery, events, timers, and services.
+- [ ] Expand bus, interrupt, and DMA support with capability checks and clear limits; preserve isolation rather than exposing unrestricted hardware access.
+- [ ] Add practical driver targets incrementally (for example, storage, network, and input) behind stable OS interfaces.
+- [ ] Specify typed service interfaces and error codes instead of relying only on generic integer operation/argument tuples.
+
+#### 4. Driver-language and toolchain improvements
+
+- [ ] Fill the documented PrismCC language gaps needed by real drivers, prioritizing enums, reusable modules, and safe device descriptor/register layouts.
+- [ ] Design any pointer support as checked VM memory access; do not grant drivers raw kernel pointers or unrestricted physical access.
+- [ ] Improve compiler diagnostics, resource-limit reporting, ABI validation, and compatibility checks for old packages.
+- [ ] Keep compilation and packaging in PrismOS; host-side tools may assist development but must not be required to produce a working driver package.
+
+#### 5. Validation and compatibility
+
+- [ ] Add repeatable tests for package validation, device matching, resource cleanup, driver faults, stop/reload, and API bounds.
+- [ ] Maintain QEMU-based examples and a supported-device matrix so each new API has a runnable in-OS test.
+- [ ] Document security boundaries, ABI compatibility, and unsupported hardware features alongside each API.
+
+**Current implementation:** stage 1 has started. `driver list` now displays each resident package path and clearly reports an empty driver list; the remaining boxes are planned work, not implemented yet.
 
 The AC'97 example targets QEMU's Intel `8086:2415` device. Run `make run-piano` to build the ISO, create a fresh dedicated `build/piano-disk.img`, copy the driver and piano sources onto it, boot QEMU with AC'97, and automatically compile and launch the piano. This leaves the normal `build/disk.img` untouched; the dedicated piano image is recreated each time. Hold `Z X C V B N M ,` or `S D G H J` to sustain a note until the key is released; press Escape to exit. Audio is silent by default; set `QEMU_AUDIO_BACKEND=alsa` or `QEMU_AUDIO_BACKEND=pa` if that backend is available on the host and audible output is wanted. `make run-ac97` remains available for manual driver testing.
 

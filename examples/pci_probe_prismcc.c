@@ -1,7 +1,7 @@
 // PCI resource and DMA smoke test for QEMU's common AC'97 audio controller.
 // Copy to /PCIAC97.C, then compile with:
 //   cc /PCIAC97.C /DRIVERS/PCIAC97.PDR
-// Run with driver-run /DRIVERS/PCIAC97.PDR, then press Esc to exit.
+// Run with driver run /DRIVERS/PCIAC97.PDR, then press Esc to exit.
 
 int driver_init() {
     print("Starting AC'97 PCI resource probe");

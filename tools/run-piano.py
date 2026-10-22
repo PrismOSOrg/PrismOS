@@ -132,7 +132,7 @@ def main():
         wait_for_log(serial_log, COMPILE_DONE, 90, process)
         send_command(monitor, "cc /piano.c /apps/piano.app")
         wait_for_log(serial_log, COMPILE_DONE, 90, process, occurrences=2)
-        send_command(monitor, "driver-start /drivers/ac97.pdr")
+        send_command(monitor, "driver start /drivers/ac97.pdr")
         wait_for_log(serial_log, DRIVER_READY, 45, process)
         send_command(monitor, "app-run /apps/piano.app")
         wait_for_log(serial_log, APP_RUNNING, 45, process)

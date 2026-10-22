@@ -100,6 +100,7 @@ $(BUILD)/partition_manager_app.o \
 $(BUILD)/network_manager_app.o \
 $(BUILD)/package_manager.o \
 $(BUILD)/package_manager_app.o \
+$(BUILD)/package_api.o \
 $(BUILD)/sha256.o \
 $(BUILD)/app_manager.o
 

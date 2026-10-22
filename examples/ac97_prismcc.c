@@ -1,7 +1,7 @@
 // PrismCC AC'97 playback driver for QEMU's Intel 82801AA-compatible device.
 // Copy to /AC97.C, then compile with:
 //   cc /AC97.C /DRIVERS/AC97.PDR
-// Start with driver-start /DRIVERS/AC97.PDR and stop with driver-stop <id>.
+// Start with driver start /DRIVERS/AC97.PDR and stop with driver stop <id>.
 // driver_service(0, service_id, 0) advertises the audio service.
 // driver_service(1, frequency_hz, 0) starts a continuous sine-wave tone.
 // driver_service(2, 0, 0) stops the tone.

@@ -6,9 +6,18 @@
 #include "net/network.h"
 #include "net/tcp.h"
 
-#define HTTP_REQUEST_CAPACITY 512U
-#define HTTP_RAW_RESPONSE_CAPACITY (HTTP_MAX_BODY_SIZE + 2048U)
-#define HTTP_READ_CHUNK_SIZE 512U
+#define HTTP_REQUEST_CAPACITY 2048U
+#define HTTP_HEADER_CAPACITY 2048U
+#define HTTP_RAW_RESPONSE_CAPACITY (HTTP_MAX_BODY_SIZE + HTTP_HEADER_CAPACITY)
+#define HTTP_IO_CHUNK_SIZE 512U
+
+typedef struct {
+    uint32_t header_end;
+    uint32_t content_length;
+    uint8_t have_content_length;
+    uint8_t chunked;
+    uint8_t bodyless;
+} HttpResponseHeaders;
 
 static uint8_t raw_response[HTTP_RAW_RESPONSE_CAPACITY];
 
@@ -20,12 +29,17 @@ static uint32_t string_length(const char* text) {
 
 static int http_append(char* destination, uint32_t capacity, uint32_t* length,
     const char* source, uint32_t source_length) {
-    if (*length + source_length >= capacity) return -1;
+    if (source_length >= capacity - *length) return -1;
     for (uint32_t index = 0U; index < source_length; index++) {
         destination[(*length)++] = source[index];
     }
     destination[*length] = '\0';
     return 0;
+}
+
+static int http_append_text(char* destination, uint32_t capacity, uint32_t* length,
+    const char* text) {
+    return http_append(destination, capacity, length, text, string_length(text));
 }
 
 static int http_valid_host(const char* hostname) {
@@ -46,10 +60,8 @@ static int http_valid_host(const char* hostname) {
 static int http_valid_path(const char* path) {
     if (path == 0 || path[0] != '/') return 0;
     for (uint32_t index = 0U; path[index] != '\0'; index++) {
-        if ((uint8_t)path[index] < 33U || (uint8_t)path[index] > 126U
-            || path[index] == '\r' || path[index] == '\n') {
-            return 0;
-        }
+        uint8_t character = (uint8_t)path[index];
+        if (character < 33U || character > 126U) return 0;
     }
     return 1;
 }
@@ -102,6 +114,8 @@ static int http_parse_decimal(const uint8_t* data, uint32_t length, uint32_t* va
         if (result > (0xFFFFFFFFU - digit) / 10U) return -1;
         result = result * 10U + digit;
     }
+    while (index < length && (data[index] == ' ' || data[index] == '\t')) index++;
+    if (index != length) return -1;
     *value = result;
     return 0;
 }
@@ -120,40 +134,79 @@ static int http_parse_status(const uint8_t* data, uint32_t length, uint16_t* sta
     return 0;
 }
 
-static void http_copy_content_type(http_response_t* response, const uint8_t* data,
-    uint32_t length) {
-    for (uint32_t line = 0U; line + 1U < length;) {
+static int http_parse_headers(const uint8_t* raw, uint32_t raw_length,
+    http_response_t* response, HttpResponseHeaders* headers) {
+    uint32_t header_end;
+    uint32_t status_line_end = 0U;
+    if (http_find_header_end(raw, raw_length, &header_end) != 0) return 1;
+    headers->header_end = header_end;
+    headers->content_length = 0U;
+    headers->have_content_length = 0U;
+    headers->chunked = 0U;
+    headers->bodyless = 0U;
+    while (status_line_end + 1U < header_end - 4U
+        && !(raw[status_line_end] == '\r' && raw[status_line_end + 1U] == '\n')) {
+        status_line_end++;
+    }
+    if (http_parse_status(raw, status_line_end, &response->status_code) != 0) return -1;
+    headers->bodyless = (uint8_t)(response->status_code < 200U
+        || response->status_code == 204U || response->status_code == 304U);
+
+    response->content_type[0] = '\0';
+    for (uint32_t line = status_line_end + 2U; line + 1U < header_end - 2U;) {
         uint32_t line_end = line;
-        while (line_end + 1U < length
-            && !(data[line_end] == '\r' && data[line_end + 1U] == '\n')) line_end++;
-        if (line_end == line) break;
         uint32_t colon = line;
-        while (colon < line_end && data[colon] != ':') colon++;
-        if (colon < line_end && http_equal_case(&data[line], colon - line, "Content-Type")) {
-            uint32_t value = colon + 1U;
-            while (value < line_end && (data[value] == ' ' || data[value] == '\t')) value++;
-            uint32_t copy_length = line_end - value;
+        while (line_end + 1U < header_end - 2U
+            && !(raw[line_end] == '\r' && raw[line_end + 1U] == '\n')) line_end++;
+        if (line_end == line) break;
+        while (colon < line_end && raw[colon] != ':') colon++;
+        if (colon == line || colon == line_end) return -1;
+        uint32_t value = colon + 1U;
+        while (value < line_end && (raw[value] == ' ' || raw[value] == '\t')) value++;
+        uint32_t value_end = line_end;
+        while (value_end > value && (raw[value_end - 1U] == ' ' || raw[value_end - 1U] == '\t')) {
+            value_end--;
+        }
+        if (http_equal_case(&raw[line], colon - line, "Content-Length")) {
+            uint32_t parsed_length;
+            if (http_parse_decimal(&raw[value], value_end - value, &parsed_length) != 0
+                || (headers->have_content_length && parsed_length != headers->content_length)) {
+                return -1;
+            }
+            headers->content_length = parsed_length;
+            headers->have_content_length = 1U;
+        } else if (http_equal_case(&raw[line], colon - line, "Transfer-Encoding")) {
+            headers->chunked = (uint8_t)http_contains_case(&raw[value],
+                value_end - value, "chunked");
+        } else if (http_equal_case(&raw[line], colon - line, "Content-Type")) {
+            uint32_t copy_length = value_end - value;
             if (copy_length >= sizeof(response->content_type)) {
                 copy_length = sizeof(response->content_type) - 1U;
             }
             for (uint32_t index = 0U; index < copy_length; index++) {
-                response->content_type[index] = (char)data[value + index];
+                response->content_type[index] = (char)raw[value + index];
             }
             response->content_type[copy_length] = '\0';
-            return;
         }
         line = line_end + 2U;
     }
+    return 0;
 }
 
+/* Returns 0 when complete, 1 when more bytes are needed, -1 for malformed,
+ * and -2 when the decoded body exceeds the caller's buffer. */
 static int http_decode_chunks(const uint8_t* input, uint32_t input_length,
     uint8_t* output, uint32_t output_capacity, uint32_t* output_length) {
     uint32_t cursor = 0U;
     uint32_t written = 0U;
-    while (cursor < input_length) {
+    while (1) {
         uint32_t chunk_size = 0U;
         uint32_t digits = 0U;
-        while (cursor < input_length && input[cursor] != '\r' && input[cursor] != ';') {
+        uint32_t line_end = cursor;
+        while (line_end + 1U < input_length
+            && !(input[line_end] == '\r' && input[line_end + 1U] == '\n')) line_end++;
+        if (line_end + 1U >= input_length) return 1;
+        while (cursor < line_end && input[cursor] != ';') {
             uint8_t character = input[cursor++];
             uint32_t value;
             if (character >= '0' && character <= '9') value = character - '0';
@@ -165,114 +218,118 @@ static int http_decode_chunks(const uint8_t* input, uint32_t input_length,
             digits++;
         }
         if (digits == 0U) return -1;
-        while (cursor < input_length && input[cursor] != '\r') cursor++;
-        if (cursor + 1U >= input_length || input[cursor] != '\r' || input[cursor + 1U] != '\n') return -1;
-        cursor += 2U;
+        cursor = line_end + 2U;
         if (chunk_size == 0U) {
-            *output_length = written;
-            return 0;
+            while (1) {
+                uint32_t trailer_end = cursor;
+                while (trailer_end + 1U < input_length
+                    && !(input[trailer_end] == '\r' && input[trailer_end + 1U] == '\n')) {
+                    trailer_end++;
+                }
+                if (trailer_end + 1U >= input_length) return 1;
+                if (trailer_end == cursor) {
+                    *output_length = written;
+                    return 0;
+                }
+                for (uint32_t index = cursor; index < trailer_end; index++) {
+                    if (input[index] < 32U && input[index] != '\t') return -1;
+                }
+                cursor = trailer_end + 2U;
+            }
         }
-        if (chunk_size > input_length - cursor || cursor + chunk_size + 2U > input_length
-            || chunk_size > output_capacity - written) return -1;
-        for (uint32_t index = 0U; index < chunk_size; index++) output[written++] = input[cursor++];
+        if (chunk_size > input_length - cursor
+            || input_length - cursor - chunk_size < 2U) return 1;
+        if (chunk_size > output_capacity - written) return -2;
+        for (uint32_t index = 0U; index < chunk_size; index++) {
+            output[written++] = input[cursor++];
+        }
         if (input[cursor] != '\r' || input[cursor + 1U] != '\n') return -1;
         cursor += 2U;
     }
-    return -1;
 }
 
-static int http_parse_response(const uint8_t* raw, uint32_t raw_length,
-    http_response_t* response) {
-    uint32_t body_offset;
-    uint32_t header_end;
-    uint32_t content_length = 0U;
-    uint8_t have_content_length = 0U;
-    uint8_t chunked = 0U;
-    uint32_t body_available;
-
-    if (http_find_header_end(raw, raw_length, &body_offset) != 0) {
-        DEBUG_LOG("http: response has no complete header terminator");
-        return -1;
+static int http_decode_response(const uint8_t* raw, uint32_t raw_length,
+    http_response_t* response, HttpResponseHeaders* headers) {
+    uint32_t body_offset = headers->header_end;
+    uint32_t body_available = raw_length - body_offset;
+    response->body_length = 0U;
+    if (headers->bodyless) return 0;
+    if (headers->chunked) {
+        return http_decode_chunks(&raw[body_offset], body_available, response->body,
+            response->body_capacity, &response->body_length);
     }
-    header_end = body_offset - 4U;
-    uint32_t status_line_end = 0U;
-    while (status_line_end + 1U < header_end
-        && !(raw[status_line_end] == '\r' && raw[status_line_end + 1U] == '\n')) status_line_end++;
-    if (http_parse_status(raw, status_line_end, &response->status_code) != 0) {
-        DEBUG_LOG("http: invalid status line");
-        return -1;
+    if (headers->have_content_length) {
+        if (headers->content_length > response->body_capacity) return -2;
+        if (headers->content_length > body_available) return 1;
+        body_available = headers->content_length;
+    } else if (body_available > response->body_capacity) {
+        return -2;
     }
-
-    for (uint32_t line = status_line_end + 2U; line + 1U < header_end;) {
-        uint32_t line_end = line;
-        uint32_t colon = line;
-        while (line_end + 1U < header_end
-            && !(raw[line_end] == '\r' && raw[line_end + 1U] == '\n')) line_end++;
-        if (line_end == line) break;
-        while (colon < line_end && raw[colon] != ':') colon++;
-        if (colon < line_end) {
-            uint32_t value = colon + 1U;
-            while (value < line_end && (raw[value] == ' ' || raw[value] == '\t')) value++;
-            if (http_equal_case(&raw[line], colon - line, "Content-Length")) {
-                if (http_parse_decimal(&raw[value], line_end - value, &content_length) != 0) {
-                    DEBUG_LOG("http: invalid Content-Length header");
-                    return -1;
-                }
-                have_content_length = 1U;
-            } else if (http_equal_case(&raw[line], colon - line, "Transfer-Encoding")) {
-                chunked = (uint8_t)http_contains_case(&raw[value], line_end - value, "chunked");
-            }
-        }
-        line = line_end + 2U;
+    for (uint32_t index = 0U; index < body_available; index++) {
+        response->body[index] = raw[body_offset + index];
     }
-    http_copy_content_type(response, raw, header_end);
-    body_available = raw_length - body_offset;
+    response->body_length = body_available;
+    return 0;
+}
 
-    if (chunked) {
-        if (http_decode_chunks(&raw[body_offset], body_available, response->body,
-            response->body_capacity, &response->body_length) != 0) {
-            DEBUG_LOG("http: invalid chunked response body");
-            return -1;
-        }
-    } else {
-        uint32_t copy_length = body_available;
-        if (have_content_length) {
-            if (content_length > body_available) return -2;
-            copy_length = content_length;
-        }
-        if (copy_length > response->body_capacity) return -3;
-        for (uint32_t index = 0U; index < copy_length; index++) response->body[index] = raw[body_offset + index];
-        response->body_length = copy_length;
+static int http_header_name_valid(const char* name) {
+    if (name == 0 || name[0] == '\0') return 0;
+    for (uint32_t index = 0U; name[index] != '\0'; index++) {
+        uint8_t character = (uint8_t)name[index];
+        if (!((character >= 'a' && character <= 'z')
+            || (character >= 'A' && character <= 'Z')
+            || (character >= '0' && character <= '9')
+            || character == '!' || character == '#' || character == '$'
+            || character == '%' || character == '&' || character == '\''
+            || character == '*' || character == '+' || character == '-'
+            || character == '.' || character == '^' || character == '_'
+            || character == '`' || character == '|' || character == '~')) return 0;
+        if (index >= 255U) return 0;
+    }
+    return 1;
+}
+
+static int http_header_value_valid(const char* value) {
+    if (value == 0) return 0;
+    for (uint32_t index = 0U; value[index] != '\0'; index++) {
+        uint8_t character = (uint8_t)value[index];
+        if ((character < 32U && character != '\t') || character == 127U) return 0;
+        if (index >= 1023U) return 0;
+    }
+    return 1;
+}
+
+static int http_reserved_header(const char* name) {
+    uint32_t length = string_length(name);
+    return http_equal_case((const uint8_t*)name, length, "Host")
+        || http_equal_case((const uint8_t*)name, length, "Content-Length")
+        || http_equal_case((const uint8_t*)name, length, "Transfer-Encoding")
+        || http_equal_case((const uint8_t*)name, length, "Connection");
+}
+
+static int http_has_user_agent(const http_request_t* request) {
+    for (uint32_t index = 0U; index < request->header_count; index++) {
+        if (http_equal_case((const uint8_t*)request->headers[index].name,
+            string_length(request->headers[index].name), "User-Agent")) return 1;
     }
     return 0;
 }
 
-int http_get(const char* hostname, const char* path, uint16_t port,
-    uint32_t timeout_ms, http_response_t* response) {
-    static const char get_prefix[] = "GET ";
-    static const char http_version[] = " HTTP/1.0\r\nHost: ";
-    static const char port_separator[] = ":";
-    static const char user_agent[] = "\r\nUser-Agent: PrismOS/0.1\r\nConnection: close\r\n\r\n";
-    network_interface_t* interface = network_default_interface();
-    uint8_t destination[4];
-    char request[HTTP_REQUEST_CAPACITY];
+static int http_build_request(const char* hostname, const char* path, uint16_t port,
+    const http_request_t* request, char* output, uint32_t capacity, uint32_t* output_length) {
+    static const char* const methods[] = {"GET", "POST", "PUT", "DELETE"};
     char port_text[6];
-    uint32_t request_length = 0U;
-    uint32_t started;
-    uint32_t raw_length = 0U;
-    uint32_t elapsed;
+    uint32_t length = 0U;
     uint32_t port_length = 0U;
-    int result;
-
-    if (hostname == 0 || response == 0 || response->body == 0
-        || response->body_capacity == 0U || port == 0U || timeout_ms == 0U
-        || !http_valid_host(hostname) || !http_valid_path(path)
-        || interface == 0 || !interface->link_up) return -1;
-    response->status_code = 0U;
-    response->body_length = 0U;
-    response->content_type[0] = '\0';
+    uint32_t value = port;
+    output[0] = '\0';
+    if (request->method < HTTP_METHOD_GET || request->method > HTTP_METHOD_DELETE) return -1;
+    if (http_append_text(output, capacity, &length, methods[request->method]) != 0
+        || http_append_text(output, capacity, &length, " ") != 0
+        || http_append_text(output, capacity, &length, path) != 0
+        || http_append_text(output, capacity, &length, " HTTP/1.0\r\nHost: ") != 0
+        || http_append_text(output, capacity, &length, hostname) != 0) return -1;
     if (port != 80U) {
-        uint32_t value = port;
         do {
             port_text[port_length++] = (char)('0' + value % 10U);
             value /= 10U;
@@ -283,8 +340,94 @@ int http_get(const char* hostname, const char* path, uint16_t port,
             port_text[right] = temporary;
         }
         port_text[port_length] = '\0';
+        if (http_append_text(output, capacity, &length, ":") != 0
+            || http_append(output, capacity, &length, port_text, port_length) != 0) return -1;
     }
+    if (http_append_text(output, capacity, &length, "\r\n") != 0) return -1;
+    for (uint32_t index = 0U; index < request->header_count; index++) {
+        const http_header_t* header = &request->headers[index];
+        if (!http_header_name_valid(header->name) || !http_header_value_valid(header->value)
+            || http_reserved_header(header->name)
+            || http_append_text(output, capacity, &length, header->name) != 0
+            || http_append_text(output, capacity, &length, ": ") != 0
+            || http_append_text(output, capacity, &length, header->value) != 0
+            || http_append_text(output, capacity, &length, "\r\n") != 0) return -1;
+    }
+    if (!http_has_user_agent(request)
+        && http_append_text(output, capacity, &length, "User-Agent: PrismOS/0.1\r\n") != 0) return -1;
+    if (http_append_text(output, capacity, &length, "Connection: close\r\nContent-Length: ") != 0) return -1;
+    char content_length[11];
+    uint32_t digits = 0U;
+    value = request->body_length;
+    do {
+        content_length[digits++] = (char)('0' + value % 10U);
+        value /= 10U;
+    } while (value != 0U);
+    for (uint32_t left = 0U, right = digits - 1U; left < right; left++, right--) {
+        char temporary = content_length[left];
+        content_length[left] = content_length[right];
+        content_length[right] = temporary;
+    }
+    if (http_append(output, capacity, &length, content_length, digits) != 0
+        || http_append_text(output, capacity, &length, "\r\n\r\n") != 0) return -1;
+    *output_length = length;
+    return 0;
+}
 
+static int http_send_bytes(const uint8_t* data, uint32_t length, uint32_t timeout_ms) {
+    while (length != 0U) {
+        uint16_t part_length = (uint16_t)(length > HTTP_IO_CHUNK_SIZE
+            ? HTTP_IO_CHUNK_SIZE : length);
+        if (tcp_send(data, part_length, timeout_ms) != 0) return -1;
+        data += part_length;
+        length -= part_length;
+    }
+    return 0;
+}
+
+static int http_send_body(const http_request_t* request, uint32_t timeout_ms) {
+    uint8_t chunk[HTTP_IO_CHUNK_SIZE];
+    uint32_t sent = 0U;
+    while (sent < request->body_length) {
+        uint32_t capacity = request->body_length - sent;
+        uint32_t length;
+        if (capacity > sizeof(chunk)) capacity = sizeof(chunk);
+        if (request->body_read != 0) {
+            length = 0U;
+            if (request->body_read(request->body_context, chunk, capacity, &length) != 0
+                || length == 0U || length > capacity) return -1;
+            if (http_send_bytes(chunk, length, timeout_ms) != 0) return -1;
+        } else {
+            length = capacity;
+            if (http_send_bytes(&request->body[sent], length, timeout_ms) != 0) return -1;
+        }
+        sent += length;
+    }
+    return 0;
+}
+
+int http_request(const char* hostname, const char* path, uint16_t port,
+    uint32_t timeout_ms, const http_request_t* request, http_response_t* response) {
+    network_interface_t* interface = network_default_interface();
+    uint8_t destination[4];
+    char request_headers[HTTP_REQUEST_CAPACITY];
+    uint32_t request_length = 0U;
+    uint32_t raw_length = 0U;
+    uint32_t started;
+    int result;
+
+    if (hostname == 0 || request == 0 || response == 0 || response->body == 0
+        || response->body_capacity == 0U || port == 0U || timeout_ms == 0U
+        || request->header_count > HTTP_MAX_HEADERS
+        || (request->header_count != 0U && request->headers == 0)
+        || (request->body_length != 0U && (request->body == 0) == (request->body_read == 0))
+        || !http_valid_host(hostname) || !http_valid_path(path)
+        || interface == 0 || !interface->link_up) return -1;
+    response->status_code = 0U;
+    response->body_length = 0U;
+    response->content_type[0] = '\0';
+    if (http_build_request(hostname, path, port, request, request_headers,
+        sizeof(request_headers), &request_length) != 0) return -1;
     if (dns_resolve_ipv4(hostname, timeout_ms, destination) != 0) {
         DEBUG_LOG("http: DNS lookup failed");
         return -2;
@@ -293,32 +436,18 @@ int http_get(const char* hostname, const char* path, uint16_t port,
         DEBUG_LOG("http: TCP connection failed");
         return -3;
     }
-    DEBUG_LOG("http: TCP connection ready");
-
-    request[0] = '\0';
-    if (http_append(request, sizeof(request), &request_length, get_prefix, sizeof(get_prefix) - 1U) != 0
-        || http_append(request, sizeof(request), &request_length, path, string_length(path)) != 0
-        || http_append(request, sizeof(request), &request_length, http_version, sizeof(http_version) - 1U) != 0
-        || http_append(request, sizeof(request), &request_length, hostname, string_length(hostname)) != 0
-        || (port != 80U && (http_append(request, sizeof(request), &request_length,
-            port_separator, sizeof(port_separator) - 1U) != 0
-            || http_append(request, sizeof(request), &request_length, port_text, port_length) != 0))
-        || http_append(request, sizeof(request), &request_length, user_agent, sizeof(user_agent) - 1U) != 0) {
-        (void)tcp_close(1000U);
-        return -1;
-    }
-    if (tcp_send((const uint8_t*)request, (uint16_t)request_length, timeout_ms) != 0) {
+    if (http_send_bytes((const uint8_t*)request_headers, request_length, timeout_ms) != 0
+        || http_send_body(request, timeout_ms) != 0) {
         (void)tcp_close(1000U);
         DEBUG_LOG("http: request transmission failed");
         return -4;
     }
-    DEBUG_LOG("http: request sent and acknowledged");
 
     started = system_uptime_ms();
     while (raw_length < sizeof(raw_response)) {
-        uint8_t chunk[HTTP_READ_CHUNK_SIZE];
+        uint8_t chunk[HTTP_IO_CHUNK_SIZE];
         uint16_t chunk_length = 0U;
-        elapsed = system_uptime_ms() - started;
+        uint32_t elapsed = system_uptime_ms() - started;
         if (elapsed >= timeout_ms) {
             (void)tcp_close(1000U);
             return -5;
@@ -326,33 +455,60 @@ int http_get(const char* hostname, const char* path, uint16_t port,
         result = tcp_read_wait(chunk, sizeof(chunk), &chunk_length, timeout_ms - elapsed);
         if (result == -2) break;
         if (result != 0) {
-            DEBUG_LOG(raw_length == 0U
-                ? "http: timed out waiting for the first response bytes"
-                : "http: timed out waiting for the rest of the response");
             (void)tcp_close(1000U);
             return -5;
         }
-        DEBUG_LOG("http: received a TCP response payload");
+        if (chunk_length > sizeof(raw_response) - raw_length) {
+            (void)tcp_close(1000U);
+            return -6;
+        }
         for (uint32_t index = 0U; index < chunk_length; index++) {
             raw_response[raw_length++] = chunk[index];
         }
+        HttpResponseHeaders headers;
+        result = http_parse_headers(raw_response, raw_length, response, &headers);
+        if (result < 0) {
+            (void)tcp_close(1000U);
+            return -7;
+        }
+        if (result == 0) {
+            result = http_decode_response(raw_response, raw_length, response, &headers);
+            if (result == -2) {
+                (void)tcp_close(1000U);
+                return -6;
+            }
+            if (result < 0) {
+                (void)tcp_close(1000U);
+                return -7;
+            }
+            if (headers.bodyless || (headers.have_content_length && result == 0)
+                || (headers.chunked && result == 0)) {
+                (void)tcp_close(1000U);
+                return 0;
+            }
+        }
     }
     (void)tcp_close(1000U);
-    DEBUG_LOG("http: response stream complete");
-    if (raw_length == 0U) DEBUG_LOG("http: peer closed without sending response bytes");
-    result = http_parse_response(raw_response, raw_length, response);
-    if (result == -2) {
-        DEBUG_LOG("http: incomplete Content-Length body");
-        return -5;
-    }
-    if (result == -3) {
-        DEBUG_LOG("http: response body exceeds caller buffer");
-        return -6;
-    }
-    if (result != 0) {
-        DEBUG_LOG("http: invalid or unsupported response");
-        return -7;
-    }
-    DEBUG_LOG("http: response received");
+    if (raw_length == sizeof(raw_response)) return -6;
+    HttpResponseHeaders headers;
+    result = http_parse_headers(raw_response, raw_length, response, &headers);
+    if (result != 0) return -7;
+    result = http_decode_response(raw_response, raw_length, response, &headers);
+    if (result == 1) return -5;
+    if (result == -2) return -6;
+    if (result != 0) return -7;
     return 0;
+}
+
+int http_get(const char* hostname, const char* path, uint16_t port,
+    uint32_t timeout_ms, http_response_t* response) {
+    http_request_t request;
+    request.method = HTTP_METHOD_GET;
+    request.headers = 0;
+    request.header_count = 0U;
+    request.body = 0;
+    request.body_length = 0U;
+    request.body_read = 0;
+    request.body_context = 0;
+    return http_request(hostname, path, port, timeout_ms, &request, response);
 }

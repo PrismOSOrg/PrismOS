@@ -160,14 +160,14 @@ The in-OS compiler can build a driver package when the output filename ends in `
 ```text
 mkdir /DRIVERS
 cc /SERDRV.C /DRIVERS/SERIAL.PDR
-driver-start /DRIVERS/SERIAL.PDR
-driver-list
-driver-stop 1
+driver start /DRIVERS/SERIAL.PDR
+driver list
+driver stop 1
 ```
 
-Driver sources must define zero-argument `int driver_init()`, `void driver_poll()`, `void driver_shutdown()`, and `int main()` functions. `driver-start` runs the three lifecycle callbacks as a resident service; `driver-list` shows active IDs and states; `driver-stop <id>` requests shutdown. A resident driver that polls `driver_should_stop()` is also shut down when Esc is pressed; the check leaves non-Escape keyboard events queued for the shell or foreground app. `driver-run` remains a synchronous foreground mode in which `main()` owns the lifecycle. The compiler validates the entry points and sets the driver package flag; driver packages cannot be launched as applications.
+Driver sources must define zero-argument `int driver_init()`, `void driver_poll()`, `void driver_shutdown()`, and `int main()` functions. `driver start` runs the three lifecycle callbacks as a resident service; `driver list` shows each active driver's ID, state, and package path (or reports when none are active); `driver stop <id>` requests shutdown. A resident driver that polls `driver_should_stop()` is also shut down when Esc is pressed; the check leaves non-Escape keyboard events queued for the shell or foreground app. `driver run` remains a synchronous foreground mode in which `main()` owns the lifecycle. The compiler validates the entry points and sets the driver package flag; driver packages cannot be launched as applications.
 
-Any resident driver may additionally export `int driver_service(int operation, int argument0, int argument1)`. Apps call it with `driver_service_call(driverId, operation, argument0, argument1)`; the driver ID is the one shown by `driver-list`. For discovery, a driver should return `1` for operation `0` when `argument0` matches one of its service-type identifiers, and `0` otherwise. Apps use `driver_service_find(serviceType)` to find the first matching running driver. The callback runs synchronously in that driver's isolated VM context and returns an integer to the app. A driver without this optional callback remains usable through its lifecycle but has no app-callable service. Legacy packages with 16-byte lifecycle tables remain loadable; recompile a package to include the optional service entry. Each callback is bounded to 256 VM slices, and a callback that exceeds that limit is stopped.
+Any resident driver may additionally export `int driver_service(int operation, int argument0, int argument1)`. Apps call it with `driver_service_call(driverId, operation, argument0, argument1)`; the driver ID is the one shown by `driver list`. For discovery, a driver should return `1` for operation `0` when `argument0` matches one of its service-type identifiers, and `0` otherwise. Apps use `driver_service_find(serviceType)` to find the first matching running driver. The callback runs synchronously in that driver's isolated VM context and returns an integer to the app. A driver without this optional callback remains usable through its lifecycle but has no app-callable service. Legacy packages with 16-byte lifecycle tables remain loadable; recompile a package to include the optional service entry. Each callback is bounded to 256 VM slices, and a callback that exceeds that limit is stopped.
 
 Driver hardware built-ins are compiled into BCVM operations and run by the ring-3 interpreter. Hardware access is available only through the kernel's validated system-call bridge:
 
@@ -206,15 +206,15 @@ To use the piano on an existing PrismOS volume, copy the two sources as `/AC97.C
 
 ```text
 cc /AC97.C /DRIVERS/AC97.PDR
-driver-start /DRIVERS/AC97.PDR
-driver-list
+driver start /DRIVERS/AC97.PDR
+driver list
 cc /PIANO.C /APPS/PIANO.APP
 /APPS/PIANO.APP
 ```
 
-The piano automatically discovers the running audio driver. Play with `Z X C V B N M ,` (white keys) and `S D G H J` (black keys), and press Escape to exit. Stop the driver afterward with `driver-stop <id>`.
+The piano automatically discovers the running audio driver. Play with `Z X C V B N M ,` (white keys) and `S D G H J` (black keys), and press Escape to exit. Stop the driver afterward with `driver stop <id>`.
 
-Resident drivers are scheduled round-robin from the 100 Hz PIT tick, one driver slice per tick. A timer interrupt requests a yield, which the isolated BCVM checks at most every 128 bytecode instructions; slices also have a 5,000-instruction ceiling. This is preemptive time-slicing at BCVM instruction boundaries on a single CPU, not parallel execution. The foreground `driver-run` command remains synchronous.
+Resident drivers are scheduled round-robin from the 100 Hz PIT tick, one driver slice per tick. A timer interrupt requests a yield, which the isolated BCVM checks at most every 128 bytecode instructions; slices also have a 5,000-instruction ceiling. This is preemptive time-slicing at BCVM instruction boundaries on a single CPU, not parallel execution. The foreground `driver run` command remains synchronous.
 
 Interrupt delivery is limited to claimed PCI devices using an eligible legacy 8259 PIC IRQ line. IRQ0 (timer), IRQ1 (keyboard), IRQ2 (cascade), IRQ4 (COM1), IRQ8 (RTC), and lines already owned by kernel handlers cannot be claimed. The IRQ handler only queues an event; it never runs driver code. After subscribing with `driver_pci_subscribe_irq(bdf)`, the driver reads events in `driver_poll()` with `driver_irq_read()`, acknowledges the device through its BAR, drains the queue, then calls `driver_irq_ack()` to re-enable the PIC line. The line remains masked until acknowledged to prevent an unserviced device from causing an interrupt storm. MSI/MSI-X and APIC interrupt routing are not supported.
 

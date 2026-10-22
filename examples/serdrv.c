@@ -1,5 +1,5 @@
 // PrismCC COM1 UART echo driver. Copy to /SERDRV.C on a PrismOS drive.
-// Then create /DRIVERS, compile to /DRIVERS/SERIAL.PDR, and run driver-run.
+// Then create /DRIVERS, compile to /DRIVERS/SERIAL.PDR, and run driver run.
 // Press Esc in the VM console to request shutdown.
 //
 // Ports are decimal because PrismCC currently accepts decimal integer

@@ -1003,6 +1003,62 @@ int fat32_read_file(const char* abs_path, char* out, uint32_t out_capacity, uint
     return 0;
 }
 
+int fat32_read_file_segment(const char* abs_path, uint32_t offset, char* out,
+    uint32_t capacity, uint32_t* out_size, uint32_t* out_total_size) {
+    uint32_t parent;
+    uint32_t size;
+    uint32_t cluster;
+    uint32_t bytes_per_cluster;
+    uint32_t cluster_offset;
+    uint32_t remaining;
+    uint32_t copied = 0U;
+    uint32_t free_sector = 0U;
+    uint32_t free_offset = 0U;
+    DirEntryRef ref;
+    uint8_t leaf[11];
+
+    if (!fs.mounted || abs_path == NULL || out == NULL || capacity == 0U
+        || out_size == NULL || out_total_size == NULL
+        || resolve_parent_and_leaf(abs_path, &parent, leaf) != 0
+        || find_entry_in_directory(parent, leaf, &ref, &free_sector, &free_offset) != 1
+        || (ref.entry[11] & FAT32_ATTR_DIRECTORY) != 0U)
+        return -1;
+
+    size = read_u32le(&ref.entry[28]);
+    *out_total_size = size;
+    *out_size = 0U;
+    if (offset > size) return -1;
+    if (offset == size) return 0;
+
+    cluster = entry_cluster(ref.entry);
+    if (!is_data_cluster(cluster)) return -1;
+    bytes_per_cluster = cluster_bytes();
+    uint32_t clusters_to_skip = offset / bytes_per_cluster;
+    cluster_offset = offset % bytes_per_cluster;
+    for (uint32_t skipped = 0U; skipped < clusters_to_skip; skipped++) {
+        cluster = read_fat_entry(cluster);
+        if (!is_data_cluster(cluster)) return -1;
+    }
+
+    remaining = size - offset;
+    if (remaining > capacity) remaining = capacity;
+    while (copied < remaining) {
+        uint32_t chunk = bytes_per_cluster - cluster_offset;
+        if (chunk > remaining - copied) chunk = remaining - copied;
+        if (read_cluster_bytes(cluster, cluster_offset,
+                (uint8_t*)out + copied, chunk) != 0)
+            return -1;
+        copied += chunk;
+        cluster_offset = 0U;
+        if (copied < remaining) {
+            cluster = read_fat_entry(cluster);
+            if (!is_data_cluster(cluster)) return -1;
+        }
+    }
+    *out_size = copied;
+    return 0;
+}
+
 int fat32_make_dir(const char* abs_path) {
     uint8_t leaf[11];
     uint32_t parent;

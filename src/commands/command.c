@@ -86,10 +86,7 @@ static void command_append(const char* arguments);
 static void command_edit(const char* arguments);
 static void command_ide(const char* arguments);
 static void command_cc(const char* arguments);
-static void command_driver_run(const char* arguments);
-static void command_driver_start(const char* arguments);
-static void command_driver_stop(const char* arguments);
-static void command_driver_list(const char* arguments);
+static void command_driver(const char* arguments);
 static int parse_drive_index(const char* text, uint32_t* out_index);
 static void command_mv(const char* arguments);
 static void command_partitions(const char* arguments);
@@ -172,10 +169,7 @@ static const Command commands[] = {
     {{"comport", "Sends a line of text through the COM1 serial port, useful for external serial terminals and diagnostics.", "comport <text>", "text: message to transmit; spaces are included.", "comport test message"}, command_comport},
     {{"delete", "Removes a file or an empty directory. Non-empty directories cannot be removed.", "delete <path>", "path: existing file or empty directory path.", "delete /OLD.TXT"}, command_delete},
     {{"drive", "Lists physical ATA drives and capacities, or switches to a drive and mounts its first supported FAT32 volume. Partition slots are selected with partitions mount.", "drive [index]", "index: optional zero-based physical drive number shown by drive; it is not an MBR partition slot. Switching resets the current directory to root.", "drive 1"}, command_drive},
-    {{"driver-list", "Lists resident PrismCC drivers and their lifecycle state.", "driver-list", "None.", "driver-list"}, command_driver_list},
-    {{"driver-run", "Loads and runs a PrismCC driver synchronously in the foreground. Use driver-start for a resident driver.", "driver-run <path.pdr>", "path.pdr: compiled PrismCC driver package.", "driver-run /DRIVERS/SERIAL.PDR"}, command_driver_run},
-    {{"driver-start", "Starts a PrismCC driver as a resident service while keeping the shell available.", "driver-start <path.pdr>", "path.pdr: compiled PrismCC driver package with lifecycle entry metadata.", "driver-start /DRIVERS/SERIAL.PDR"}, command_driver_start},
-    {{"driver-stop", "Requests a resident driver to run driver_shutdown() and release its resources.", "driver-stop <id>", "id: driver number printed by driver-start or driver-list.", "driver-stop 1"}, command_driver_stop},
+    {{"driver", "Runs, starts, lists, or stops PrismCC drivers.", "driver <run|start|list|stop> [path.pdr|id]", "run: synchronously execute a driver in the foreground. start: launch it as a resident service. list: show resident drivers. stop: request shutdown by driver ID.", "driver start /DRIVERS/SERIAL.PDR"}, command_driver},
     {{"echo", "Prints the command's remaining text to the console. Useful for quick shell messages.", "echo <text>", "text: message to display; spaces are preserved.", "echo Hello PrismOS"}, command_echo},
     {{"edit", "Opens a text file in the built-in full-screen editor. Save or exit using the editor's on-screen controls.", "edit <path>", "path: file path to open or create.", "edit /NOTES.TXT"}, command_edit},
     {{"help", "Opens the interactive command browser, or prints syntax, parameters, and an example for one named command.", "help [command]", "command: optional command name to look up.", "help drive"}, command_help},
@@ -1441,70 +1435,72 @@ static void command_pkg(const char* arguments) {
     }
 }
 
-static void command_driver_run(const char* arguments) {
+static void command_driver(const char* arguments) {
+    char operation[COMMAND_TOKEN_CAPACITY];
     char token[COMMAND_TOKEN_CAPACITY];
     char absolute[COMMAND_PATH_CAPACITY];
     const char* remainder = 0;
 
-    if (parse_token(arguments, token, sizeof(token), &remainder) != 0 || *remainder != '\0') {
-        console_writeln("Usage: driver-run <path.pdr>");
+    if (parse_token(arguments, operation, sizeof(operation), &remainder) != 0) {
+        console_writeln("Usage: driver <run|start|list|stop> [path.pdr|id]");
         return;
     }
 
-    if (resolve_to_absolute_path(token, absolute, sizeof(absolute)) != 0) {
-        console_writeln("Invalid driver path");
+    if (string_equals(operation, "list")) {
+        if (*remainder != '\0') {
+            console_writeln("Usage: driver list");
+            return;
+        }
+        app_manager_list_drivers();
         return;
     }
 
-    if (app_manager_run_driver_path(absolute) != 0) {
-        console_writeln("driver load or execution failed");
-    }
-}
+    if (string_equals(operation, "run") || string_equals(operation, "start")) {
+        if (parse_token(remainder, token, sizeof(token), &remainder) != 0 || *remainder != '\0') {
+            console_writeln(string_equals(operation, "run")
+                ? "Usage: driver run <path.pdr>"
+                : "Usage: driver start <path.pdr>");
+            return;
+        }
+        if (resolve_to_absolute_path(token, absolute, sizeof(absolute)) != 0) {
+            console_writeln("Invalid driver path");
+            return;
+        }
 
-static void command_driver_start(const char* arguments) {
-    char token[COMMAND_TOKEN_CAPACITY];
-    char absolute[COMMAND_PATH_CAPACITY];
-    const char* remainder = 0;
-    uint32_t id;
+        if (string_equals(operation, "run")) {
+            if (app_manager_run_driver_path(absolute) != 0) {
+                console_writeln("driver load or execution failed");
+            }
+            return;
+        }
 
-    if (parse_token(arguments, token, sizeof(token), &remainder) != 0 || *remainder != '\0') {
-        console_writeln("Usage: driver-start <path.pdr>");
+        uint32_t id;
+        if (app_manager_start_driver_path(absolute, &id) != 0) {
+            console_writeln("Driver could not be started (invalid package or no free slots)");
+            return;
+        }
+        console_write("Driver started as ");
+        console_write_uint(id);
+        console_writeln(" (initializing)");
         return;
     }
-    if (resolve_to_absolute_path(token, absolute, sizeof(absolute)) != 0) {
-        console_writeln("Invalid driver path");
-        return;
-    }
-    if (app_manager_start_driver_path(absolute, &id) != 0) {
-        console_writeln("Driver could not be started (invalid package or no free slots)");
+
+    if (string_equals(operation, "stop")) {
+        uint32_t id;
+        if (parse_token(remainder, token, sizeof(token), &remainder) != 0
+            || *remainder != '\0' || parse_drive_index(token, &id) != 0) {
+            console_writeln("Usage: driver stop <id>");
+            return;
+        }
+        if (app_manager_stop_driver(id) != 0) {
+            console_writeln("Driver could not be stopped");
+            return;
+        }
+        console_writeln("Driver shutdown requested");
         return;
     }
 
-    console_write("Driver started as ");
-    console_write_uint(id);
-    console_writeln(" (initializing)");
-}
-
-static void command_driver_stop(const char* arguments) {
-    char token[COMMAND_TOKEN_CAPACITY];
-    const char* remainder = 0;
-    uint32_t id;
-
-    if (parse_token(arguments, token, sizeof(token), &remainder) != 0
-        || *remainder != '\0' || parse_drive_index(token, &id) != 0
-        || app_manager_stop_driver(id) != 0) {
-        console_writeln("Usage: driver-stop <id>");
-        return;
-    }
-    console_writeln("Driver shutdown requested");
-}
-
-static void command_driver_list(const char* arguments) {
-    if (*skip_spaces(arguments) != '\0') {
-        console_writeln("Usage: driver-list");
-        return;
-    }
-    app_manager_list_drivers();
+    console_writeln("Usage: driver <run|start|list|stop> [path.pdr|id]");
 }
 
 static void command_cc(const char* arguments) {

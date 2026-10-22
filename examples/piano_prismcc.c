@@ -41,7 +41,7 @@ int main() {
             if (frequency > 0) {
                 result = driver_service_call(driver_id, 1, frequency, 0);
                 if (result != 0) {
-                    print("Audio driver service failed; check driver-list.");
+                    print("Audio driver service failed; check driver list.");
                     return 1;
                 }
                 released = app_wait_key_release(key);

@@ -31,10 +31,13 @@ enum {
 	PACKAGE_MANAGER_ERROR_ALREADY_INSTALLED = -8,
 	PACKAGE_MANAGER_ERROR_DNS = -9,
 	PACKAGE_MANAGER_ERROR_CONNECT = -10,
-	PACKAGE_MANAGER_ERROR_TIMEOUT = -11
+	PACKAGE_MANAGER_ERROR_TIMEOUT = -11,
+	PACKAGE_MANAGER_ERROR_NAME = -12
 };
 
 int package_manager_refresh(void);
+int package_manager_get_repository(char* hostname, uint32_t capacity, uint16_t* port);
+int package_manager_set_repository(const char* hostname, uint16_t port);
 uint32_t package_manager_count(void);
 int package_manager_get_entry(uint32_t index, package_manager_entry_t* out_entry);
 int package_manager_get_details(uint32_t index, char* description, uint32_t capacity);

@@ -214,6 +214,11 @@ int vfs_read_file(const char* abs_path, char* out, uint32_t out_capacity, uint32
     return fat32_read_file(abs_path, out, out_capacity, out_size);
 }
 
+int vfs_read_file_segment(const char* abs_path, uint32_t offset, char* out,
+    uint32_t capacity, uint32_t* out_size, uint32_t* out_total_size) {
+    return fat32_read_file_segment(abs_path, offset, out, capacity, out_size, out_total_size);
+}
+
 int vfs_write_file(const char* abs_path, const char* text, uint32_t text_size, int append) {
     return fat32_write_file(abs_path, text, text_size, append);
 }

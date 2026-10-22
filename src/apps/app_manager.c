@@ -18,6 +18,7 @@
 #define APPS_IDE_PATH "/APPS/IDE.APP"
 #define APPS_BANK_PATH "/APPS/BANK.APP"
 #define DRIVER_IMAGE_CAPACITY (64U * 1024U)
+#define DRIVER_PATH_CAPACITY 128U
 #define RESIDENT_DRIVER_MAX DRIVER_RUNTIME_MAX
 
 typedef enum {
@@ -35,6 +36,7 @@ typedef struct {
     uint32_t shutdown_offset;
     uint32_t service_offset;
     uint32_t runtime_handle;
+    char package_path[DRIVER_PATH_CAPACITY];
     resident_driver_state_t state;
     uint8_t callback_active;
 } resident_driver_t;
@@ -52,6 +54,24 @@ static uint32_t read_u32le(const uint8_t* source) {
         | ((uint32_t)source[3] << 24);
 }
 
+static int copy_driver_path(char* destination, const char* source) {
+    uint32_t index = 0U;
+
+    if (destination == 0 || source == 0) {
+        return -1;
+    }
+    while (source[index] != '\0' && index < DRIVER_PATH_CAPACITY - 1U) {
+        destination[index] = source[index];
+        ++index;
+    }
+    if (source[index] != '\0') {
+        destination[0] = '\0';
+        return -1;
+    }
+    destination[index] = '\0';
+    return 0;
+}
+
 static void resident_driver_release(resident_driver_t* driver) {
     uint32_t handle = driver->runtime_handle;
 
@@ -62,6 +82,7 @@ static void resident_driver_release(resident_driver_t* driver) {
     driver->state = RESIDENT_DRIVER_FREE;
     driver->callback_active = 0U;
     driver->image_size = 0U;
+    driver->package_path[0] = '\0';
 }
 
 static int ensure_directory(const char* abs_path) {
@@ -273,7 +294,7 @@ int app_manager_run_path(const char* app_abs_path, const char* args) {
     }
 
     if ((image.header.flags & PRISM_APP_FLAG_DRIVER) != 0U) {
-        ERROR_LOG("driver package rejected as an app; use driver-run");
+        ERROR_LOG("driver package rejected as an app; use driver run");
         return -1;
     }
 
@@ -309,6 +330,7 @@ int app_manager_run_driver_path(const char* driver_abs_path) {
 
 int app_manager_start_driver_path(const char* driver_abs_path, uint32_t* out_id) {
     app_loader_image_t package;
+    char package_path[DRIVER_PATH_CAPACITY];
     uint32_t table_offset;
     uint32_t code_size;
     uint32_t data_size;
@@ -316,7 +338,8 @@ int app_manager_start_driver_path(const char* driver_abs_path, uint32_t* out_id)
     int runtime_handle;
 
     if (!app_manager_ready || driver_abs_path == 0 || out_id == 0
-        || app_loader_load_image(driver_abs_path, &package) != 0
+        || copy_driver_path(package_path, driver_abs_path) != 0
+        || app_loader_load_image(package_path, &package) != 0
         || (package.header.flags & PRISM_APP_FLAG_DRIVER) == 0U
         || package.image_size > DRIVER_IMAGE_CAPACITY
         || package.image_size < BCVM_IMAGE_HEADER_SIZE) {
@@ -371,7 +394,8 @@ int app_manager_start_driver_path(const char* driver_abs_path, uint32_t* out_id)
         if (init_offset >= code_size || poll_offset >= code_size
             || shutdown_offset >= code_size
             || (service_offset != PRISM_DRIVER_SERVICE_NONE
-                && service_offset >= code_size)) {
+                && service_offset >= code_size)
+            || copy_driver_path(driver->package_path, package_path) != 0) {
             driver_runtime_destroy((uint32_t)runtime_handle);
             return -1;
         }
@@ -469,6 +493,8 @@ int app_manager_stop_driver(uint32_t id) {
 }
 
 void app_manager_list_drivers(void) {
+    uint32_t listed = 0U;
+
     for (uint32_t slot = 0U; slot < RESIDENT_DRIVER_MAX; ++slot) {
         const resident_driver_t* driver = &resident_drivers[slot];
         const char* state;
@@ -480,7 +506,13 @@ void app_manager_list_drivers(void) {
             : driver->state == RESIDENT_DRIVER_RUNNING ? "running" : "stopping";
         console_write_uint(slot + 1U);
         console_write(": ");
-        console_writeln(state);
+        console_write(state);
+        console_write(" - ");
+        console_writeln(driver->package_path);
+        ++listed;
+    }
+    if (listed == 0U) {
+        console_writeln("No resident drivers.");
     }
 }
 
