@@ -44,6 +44,22 @@ Notes:
 - `make run` launches QEMU with the generated VHDX disk, an e1000 user-mode network, and live COM1 output in the terminal; it does not save a log file.
 - `make run-serial-log` launches the same setup with COM1 output in `build/serial.log`.
 
+### macOS
+
+Install Docker Desktop and QEMU (for example, `brew install qemu`), and make sure
+Docker Desktop is running. On macOS, `make` and `make run` build PrismOS inside a
+Debian Linux container, then `make run` launches the emulator on the Mac. This
+avoids macOS's Mach-O compiler and assembler, which cannot directly produce the
+ELF kernel. The container uses amd64 emulation, including on Apple silicon, so
+the build may be slower there. To select a specific host QEMU executable, run
+`make run QEMU=/path/to/qemu-system-x86_64` (or use `qemu-system-i386`).
+QEMU starts fullscreen on macOS and scales the guest display to fit the screen.
+Override this with `make run QEMU_DISPLAY_FLAGS=` to use a window instead.
+The first build needs Docker network access to Docker Hub and Debian's package
+repositories. If Docker reports a DNS or proxy error, configure Docker Desktop's
+network settings and verify Docker Hub access with
+`docker pull debian:bookworm-slim` before retrying `make run`.
+
 If you want a reproducible cross-toolchain build, replace the host `gcc` invocations with an i686-elf cross-compiler and adjust the Makefile accordingly.
 
 ## Disk and partition support

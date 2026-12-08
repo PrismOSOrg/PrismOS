@@ -1,0 +1,17 @@
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    gcc-multilib \
+    fdisk \
+    grub-common \
+    grub-pc-bin \
+    xorriso \
+    qemu-utils \
+    mtools \
+    dosfstools \
+    util-linux \
+    python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace

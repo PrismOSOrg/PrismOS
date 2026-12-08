@@ -11,18 +11,49 @@ BUILD=build
 ISO_DIR=$(BUILD)/isodir
 DISK_MOUNT_POINT ?= $(BUILD)/disk-mnt
 
-QEMU=qemu-system-x86_64
+HOST_OS := $(shell uname -s)
+QEMU ?= $(shell if command -v qemu-system-x86_64 >/dev/null 2>&1; then echo qemu-system-x86_64; else echo qemu-system-i386; fi)
 QEMU_DISK_IMAGE ?= $(BUILD)/disk.img
 QEMU_DISK_FORMAT ?= raw
 QEMU_AUDIO_BACKEND ?= none
 PIANO_DISK_IMAGE=$(BUILD)/piano-disk.img
 QEMU_FLAGS=-boot order=d -cdrom $(BUILD)/os.iso \
 	-drive file=$(QEMU_DISK_IMAGE),format=$(QEMU_DISK_FORMAT),if=ide,index=0,media=disk \
-	-monitor none
+	-monitor none $(QEMU_DISPLAY_FLAGS)
 
-.PHONY: all run run-serial run-serial-log run-vhdx run-secondary run-net run-net-serial run-ac97 run-piano check-disk-unmounted mount-disk unmount-disk mount-vhdx unmount-vhdx prismcc new-builtin clean
+.PHONY: all run run-serial run-serial-log run-vhdx run-secondary run-net run-net-serial run-ac97 run-piano check-disk-unmounted mount-disk unmount-disk mount-vhdx unmount-vhdx prismcc new-builtin clean mac-build-image mac-build mac-run-build
+.DELETE_ON_ERROR:
 
+ifeq ($(HOST_OS),Darwin)
+MAC_BUILD_IMAGE ?= prismos-build:latest
+MAC_DOCKER_RUN = docker run --platform linux/amd64 --rm -v "$(CURDIR):/workspace" -w /workspace $(MAC_BUILD_IMAGE)
+QEMU_DISPLAY_FLAGS ?= -display cocoa,full-screen=on,zoom-to-fit=on
+
+all: mac-build
+
+mac-build-image:
+	@if ! command -v docker >/dev/null 2>&1; then \
+		echo "Docker is required to build PrismOS on macOS; install and start Docker Desktop." >&2; \
+		exit 1; \
+	fi
+	@if ! docker info >/dev/null 2>&1; then \
+		echo "Docker Desktop is not running; start it before building PrismOS." >&2; \
+		exit 1; \
+	fi
+	docker build --platform linux/amd64 -f tools/Dockerfile.build -t $(MAC_BUILD_IMAGE) tools
+
+mac-build: mac-build-image
+	$(MAC_DOCKER_RUN) make os.iso
+
+mac-run-build: mac-build-image
+	$(MAC_DOCKER_RUN) make os.iso $(BUILD)/disk.vhdx
+
+RUN_BUILD_TARGETS = check-disk-unmounted mac-run-build
+else
 all: os.iso
+RUN_BUILD_TARGETS = check-disk-unmounted os.iso $(BUILD)/disk.vhdx
+QEMU_DISPLAY_FLAGS ?=
+endif
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -244,14 +275,15 @@ $(BUILD)/disk.vhdx: $(BUILD)/disk.img
 # RUN (NO KVM)
 # -------------------------
 check-disk-unmounted:
-	@if mountpoint -q "$(DISK_MOUNT_POINT)" || find "$(BUILD)" -type f -name '*.qemu-nbd-state' -print -quit 2>/dev/null | grep -q .; then \
+	@if mount | awk -v target="$(DISK_MOUNT_POINT)" '$$3 == target { found = 1 } END { exit !found }' || \
+		find "$(BUILD)" -type f -name '*.qemu-nbd-state' -print -quit 2>/dev/null | grep -q .; then \
 		echo "Disk image is mounted on the host; run make unmount-disk first." >&2; \
 		exit 1; \
 	fi
 
 run: QEMU_DISK_IMAGE=$(BUILD)/disk.vhdx
 run: QEMU_DISK_FORMAT=vhdx
-run: check-disk-unmounted os.iso $(BUILD)/disk.vhdx
+run: $(RUN_BUILD_TARGETS)
 	$(QEMU) $(QEMU_FLAGS) -netdev user,id=net0 -device e1000,netdev=net0 -serial stdio
 
 run-serial: check-disk-unmounted os.iso $(QEMU_DISK_IMAGE)
@@ -316,7 +348,8 @@ prismcc: tools/prismcc.c src/apps/app_format.h | $(BUILD)
 	gcc -O2 -Wall -Wextra -Isrc $< -o $(BUILD)/prismcc
 
 clean:
-	@if mountpoint -q "$(DISK_MOUNT_POINT)" || find "$(BUILD)" -type f -name '*.qemu-nbd-state' -print -quit 2>/dev/null | grep -q .; then \
+	@if mount | awk -v target="$(DISK_MOUNT_POINT)" '$$3 == target { found = 1 } END { exit !found }' || \
+		find "$(BUILD)" -type f -name '*.qemu-nbd-state' -print -quit 2>/dev/null | grep -q .; then \
 		echo "Disk image is mounted on the host; unmount it before make clean." >&2; \
 		exit 1; \
 	fi
