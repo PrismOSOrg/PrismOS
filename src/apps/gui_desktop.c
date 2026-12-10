@@ -2,7 +2,9 @@
 
 #include "apps/app_manager.h"
 #include "apps/app_loader.h"
+#include "apps/bmp.h"
 #include "apps/gui_protocol.h"
+#include "apps/gui_bitmap.h"
 #include "apps/gui_cells.h"
 #include "apps/gui_icon.h"
 #include "debug/log.h"
@@ -47,14 +49,16 @@ extern const uint8_t _binary_assets_fonts_Roboto_Regular_ttf_end[];
 typedef struct {
     char name[13];
     uint8_t directory, has_icon;
-    uint8_t icon[PRISM_APP_ICON_SIZE];
+    uint32_t icon[16U * 16U];
 } DesktopItem;
 
 typedef struct {
     uint32_t pid, x, y, width, height;
     char id[GUI_APP_ID_MAX], name[GUI_APP_NAME_MAX];
+    char argument[GUI_PATH_MAX];
     GuiScene scene;
     GuiCellGrid cells;
+    GuiBitmap bitmap;
     GuiEvent events[GUI_EVENT_QUEUE];
     uint32_t head, tail;
     int closing, resizable;
@@ -84,6 +88,7 @@ static Desktop desktop;
 static GuiScene scene_buffer;
 static GuiDirectory directory_buffer;
 static GuiFileContent file_buffer;
+static GuiFileSegment segment_buffer;
 static int reload_desktop(void);
 
 static void copy_text(char* destination, const char* source, uint32_t capacity) {
@@ -100,6 +105,15 @@ static int is_app_name(const char* name) {
     uint32_t length = 0U;
     while (name[length] != '\0') length++;
     return length >= 4U && strcmp(name + length - 4U, ".APP") == 0;
+}
+
+static int is_bmp_name(const char* name) {
+    uint32_t length = 0U;
+    while (name[length] != '\0') length++;
+    if (length < 4U || name[length - 4U] != '.') return 0;
+    return (name[length - 3U] == 'B' || name[length - 3U] == 'b')
+        && (name[length - 2U] == 'M' || name[length - 2U] == 'm')
+        && (name[length - 1U] == 'P' || name[length - 1U] == 'p');
 }
 
 static int valid_text(const char* text, uint32_t capacity) {
@@ -165,7 +179,7 @@ static void focus_window(uint32_t pid) {
     }
 }
 
-static int open_app_path(const char* path) {
+static int open_app_path(const char* path, const char* argument) {
     uint32_t slot, pid, length = 0U;
     GuiWindow* window;
     app_loader_image_t image;
@@ -186,6 +200,7 @@ static int open_app_path(const char* path) {
     window->pid = pid;
     window->width = WINDOW_WIDTH;
     window->height = WINDOW_HEIGHT;
+    if (argument != 0) copy_text(window->argument, argument, sizeof(window->argument));
     for (uint32_t i = 0U; i < length; i++) {
         char c = name[i];
         window->id[i] = c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
@@ -215,10 +230,16 @@ static int open_app_id(const char* id) {
     }
     if (length == 0U || id[length] != '\0') return -1;
     copy_text(path + 9U + length, ".APP", sizeof(path) - 9U - length);
-    if (vfs_path_is_dir(path, &is_directory) == 0 && !is_directory) return open_app_path(path);
+    if (vfs_path_is_dir(path, &is_directory) == 0 && !is_directory) return open_app_path(path, 0);
     memcpy(path, "/APPS/", 6U);
     for (uint32_t i = 0U; i < length + 5U; i++) path[6U + i] = path[9U + i];
-    return open_app_path(path);
+    return open_app_path(path, 0);
+}
+
+static int open_bitmap(const char* path) {
+    int directory;
+    if (!is_bmp_name(path) || vfs_path_is_dir(path, &directory) != 0 || directory) return -1;
+    return open_app_path("/APPS/BMPVIEW.APP", path);
 }
 static int close_window(uint32_t pid) {
     GuiWindow* window = find_window(pid);
@@ -275,14 +296,35 @@ static uint32_t read_u32le(const uint8_t* bytes) {
 static void read_item_icon(DesktopItem* item) {
     char path[23] = "/DESKTOP/";
     uint8_t header[PRISM_APP_HEADER_SIZE];
+    uint8_t icon_header[BMP_HEADER_SIZE], row[1024U];
+    BmpImage image;
     uint32_t count, total, offset;
     if (item->directory) return;
     copy_text(path + 9U, item->name, sizeof(path) - 9U);
     if (vfs_read_file_segment(path, 0U, (char*)header, sizeof(header), &count, &total) != 0
         || count != sizeof(header) || gui_icon_offset(header, total, &offset) != 0) return;
-    if (vfs_read_file_segment(path, offset, (char*)item->icon, sizeof(item->icon), &count, &total) == 0
-        && gui_icon_valid(item->icon, count))
-        item->has_icon = 1U;
+    if (vfs_read_file_segment(path, offset, (char*)icon_header, sizeof(icon_header), &count, &total) != 0) return;
+    if (gui_icon_valid(icon_header, count)) {
+        uint32_t foreground = read_u32le(icon_header + 4U) & 0xFFFFFFU;
+        uint32_t background = read_u32le(icon_header + 8U) & 0xFFFFFFU;
+        for (uint32_t y = 0U; y < 16U; y++) {
+            uint16_t bits = (uint16_t)(((uint16_t)icon_header[12U + y * 2U] << 8)
+                | icon_header[13U + y * 2U]);
+            for (uint32_t x = 0U; x < 16U; x++)
+                item->icon[y * 16U + x] = (bits & (0x8000U >> x)) ? foreground : background;
+        }
+    } else {
+        if (bmp_parse(icon_header, count, total - offset, &image) != 0 || image.width > 256U) return;
+        for (uint32_t y = 0U; y < 16U; y++) {
+            uint32_t source_y = y * image.height / 16U;
+            uint32_t size = image.width * image.bytes_per_pixel;
+            if (vfs_read_file_segment(path, offset + bmp_row_offset(&image, source_y),
+                    (char*)row, size, &count, &total) != 0 || count != size) return;
+            for (uint32_t x = 0U; x < 16U; x++)
+                item->icon[y * 16U + x] = bmp_rgb(row + (x * image.width / 16U) * image.bytes_per_pixel);
+        }
+    }
+    item->has_icon = 1U;
 }
 
 static int reload_desktop(void) {
@@ -322,14 +364,17 @@ static int valid_scene(const GuiScene* scene, const GuiWindow* window) {
     if (scene->count > GUI_COMPONENT_MAX) return 0;
     for (uint32_t i = 0U; i < scene->count; i++) {
         const GuiComponent* c = &scene->components[i];
-        if (c->type < GUI_COMPONENT_LABEL || c->type > GUI_COMPONENT_TOOL
-            || (c->type != GUI_COMPONENT_LABEL && c->type != GUI_COMPONENT_CELLS && c->id == 0U)
+        if (c->type < GUI_COMPONENT_LABEL || c->type > GUI_COMPONENT_BITMAP
+            || (c->type != GUI_COMPONENT_LABEL && c->type != GUI_COMPONENT_CELLS
+                && c->type != GUI_COMPONENT_BITMAP && c->id == 0U)
             || c->width == 0U || c->height == 0U
             || c->x >= client_width || c->y >= client_height
             || c->width > client_width - c->x || c->height > client_height - c->y
             || (c->type == GUI_COMPONENT_CELLS
                 && (c->width > GUI_CELL_COLUMNS * CELL_WIDTH
                     || c->height > GUI_CELL_ROWS * CELL_HEIGHT))
+            || (c->type == GUI_COMPONENT_BITMAP
+                && (c->width > GUI_BITMAP_WIDTH || c->height > GUI_BITMAP_HEIGHT))
             || !valid_text(c->text, sizeof(c->text))) return 0;
     }
     return 1;
@@ -382,6 +427,18 @@ static int32_t desktop_service(uint32_t pid, uint32_t operation, uint32_t addres
         desktop.dirty = 1;
         return 0;
     }
+    if (operation == GUI_SERVICE_BITMAP) {
+        GuiBitmapUpdate update;
+        if (process_copy_from(pid, &update, address, sizeof(update)) != 0
+            || gui_bitmap_update(&window->bitmap, &update) != 0) {
+            ERROR_LOG("desktop rejected an invalid bitmap update");
+            return -1;
+        }
+        desktop.dirty = 1;
+        return 0;
+    }
+    if (operation == GUI_SERVICE_OPEN_ARGUMENT)
+        return process_copy_to(pid, address, window->argument, sizeof(window->argument));
     if (operation == GUI_SERVICE_TASK_INFO) {
         GuiTaskInfo task;
         GuiWindow* target;
@@ -403,7 +460,14 @@ static int32_t desktop_service(uint32_t pid, uint32_t operation, uint32_t addres
         if (process_copy_from(pid, path, address, sizeof(path)) != 0
             || !valid_text(path, sizeof(path)) || path[0] != '/'
             || vfs_normalize_path("/", path, normalized, sizeof(normalized)) != 0) return -1;
-        return open_app_path(normalized);
+        return open_app_path(normalized, 0);
+    }
+    if (operation == GUI_SERVICE_OPEN_FILE) {
+        char path[GUI_PATH_MAX], normalized[GUI_PATH_MAX];
+        if (process_copy_from(pid, path, address, sizeof(path)) != 0
+            || !valid_text(path, sizeof(path)) || path[0] != '/'
+            || vfs_normalize_path("/", path, normalized, sizeof(normalized)) != 0) return -1;
+        return open_bitmap(normalized);
     }
     if (operation == GUI_SERVICE_TASK_CLOSE) {
         GuiWindow* target = find_window(extra);
@@ -430,6 +494,15 @@ static int32_t desktop_service(uint32_t pid, uint32_t operation, uint32_t addres
         if (vfs_read_file_segment(file_buffer.path, 0U, file_buffer.content, sizeof(file_buffer.content),
                 &file_buffer.size, &file_buffer.total) != 0) return -1;
         return process_copy_to(pid, address, &file_buffer, sizeof(file_buffer));
+    }
+    if (operation == GUI_SERVICE_READ_SEGMENT) {
+        if (process_copy_from(pid, &segment_buffer, address, sizeof(segment_buffer)) != 0
+            || !valid_text(segment_buffer.path, sizeof(segment_buffer.path))
+            || segment_buffer.path[0] != '/') return -1;
+        if (vfs_read_file_segment(segment_buffer.path, segment_buffer.offset,
+                (char*)segment_buffer.data, sizeof(segment_buffer.data),
+                &segment_buffer.size, &segment_buffer.total) != 0) return -1;
+        return process_copy_to(pid, address, &segment_buffer, sizeof(segment_buffer));
     }
     if (operation >= GUI_SERVICE_CREATE_FILE && operation <= GUI_SERVICE_DELETE_DIRECTORY) {
         char path[GUI_PATH_MAX], normalized[GUI_PATH_MAX];
@@ -485,14 +558,10 @@ static void draw_icon(uint32_t index) {
     uint32_t x = (index % desktop.columns) * DESKTOP_CELL_WIDTH;
     uint32_t y = 20U + (index / desktop.columns) * DESKTOP_CELL_HEIGHT;
     if (item->has_icon) {
-        uint32_t foreground = read_u32le(item->icon + 4U) & 0xFFFFFFU;
-        uint32_t background = read_u32le(item->icon + 8U) & 0xFFFFFFU;
         for (uint32_t row = 0U; row < 16U; row++) {
-            uint16_t bits = (uint16_t)(((uint16_t)item->icon[12U + row * 2U] << 8)
-                | item->icon[13U + row * 2U]);
             for (uint32_t col = 0U; col < 16U; col++)
                 console_fill_rgb_rect(x + 24U + col * 3U, y + row * 3U, 3U, 3U,
-                    (bits & (0x8000U >> col)) ? foreground : background);
+                    item->icon[row * 16U + col]);
         }
     } else if (item->directory) {
         console_fill_rgb_rect(x + 24U, y + 8U, 48U, 36U, 0xD5A653U);
@@ -564,6 +633,19 @@ static void draw_window(const GuiWindow* window) {
                     }
                     if (cell->attributes & GUI_CELL_UNDERLINE)
                         console_fill_rgb_rect(px, py + CELL_HEIGHT - 2U, CELL_WIDTH, 1U, foreground);
+                }
+            }
+            console_reset_rgb_clip();
+            continue;
+        }
+        if (component->type == GUI_COMPONENT_BITMAP) {
+            console_set_rgb_clip(cx, cy, width, height);
+            for (uint32_t row = 0U; row < height; row++) {
+                for (uint32_t col = 0U; col < width;) {
+                    uint32_t color = window->bitmap.pixels[row][col], end = col + 1U;
+                    while (end < width && window->bitmap.pixels[row][end] == color) end++;
+                    console_fill_rgb_rect(cx + col, cy + row, end - col, 1U, color);
+                    col = end;
                 }
             }
             console_reset_rgb_clip();
@@ -746,8 +828,10 @@ static void mouse_release(void) {
         char path[23] = "/DESKTOP/";
         copy_text(path + 9U, item->name, sizeof(path) - 9U);
         if (item->directory) set_status("Open folders using File Manager.");
-        else if (!is_app_name(item->name)) set_status("Open files using File Manager.");
-        else if (open_app_path(path) != 0) set_status("Could not open GUI application.");
+        else if (is_bmp_name(item->name)) {
+            if (open_bitmap(path) != 0) set_status("Could not open bitmap viewer.");
+        } else if (!is_app_name(item->name)) set_status("Open files using File Manager.");
+        else if (open_app_path(path, 0) != 0) set_status("Could not open GUI application.");
     } else if (desktop.capture_kind == CAPTURE_CONSOLE && desktop.width >= 84U && desktop.height > STATUS_ROW_HEIGHT
         && in_rect(desktop.cursor_x, desktop.cursor_y, desktop.width - 84U,
             desktop.height - STATUS_ROW_HEIGHT, STATUS_BUTTON_WIDTH, STATUS_ROW_HEIGHT)) {

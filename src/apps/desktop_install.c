@@ -99,10 +99,12 @@ int desktop_install_defaults(const void* boot_info) {
     const uint8_t* end;
     const BootModule* tag;
     int desktop_exists, pending, modules = 0, is_directory, terminal_installed, terminal_modules = 0;
+    int viewer_installed, viewer_module = 0;
     int install_desktop;
     if (info == 0 || entry_exists("/", "DESKTOP", &desktop_exists) != 0
         || entry_exists("/DATA", "DESKINIT", &pending) != 0
-        || entry_exists("/DATA", "TERM1", &terminal_installed) != 0) return -1;
+        || entry_exists("/DATA", "TERM1", &terminal_installed) != 0
+        || entry_exists("/DATA", "BMP1", &viewer_installed) != 0) return -1;
     if (desktop_exists && (vfs_path_is_dir("/DESKTOP", &is_directory) != 0 || !is_directory)) return -1;
     install_desktop = !desktop_exists || pending;
     if (install_desktop && !pending && vfs_write_file("/DATA/DESKINIT", "1", 1U, 0) != 0) return -1;
@@ -120,22 +122,28 @@ int desktop_install_defaults(const void* boot_info) {
             modules++;
         } else if (tag->type == 3U && tag->size >= sizeof(*tag) + 8U
             && strncmp(tag->name, "appinit:", 8U) == 0) {
-            if (tag->size >= sizeof(*tag) + 8U + sizeof("TERMINAL.APP")
+            if (!terminal_installed && tag->size >= sizeof(*tag) + 8U + sizeof("TERMINAL.APP")
                 && strncmp(tag->name + 8U, "TERMINAL.APP", sizeof("TERMINAL.APP")) == 0) {
                 if (install_module(tag, "appinit:", "/DESKTOP", PRISM_APP_FLAG_GUI,
                         !terminal_installed) != 0) return -1;
                 terminal_modules |= 1;
-            } else if (tag->size >= sizeof(*tag) + 8U + sizeof("SHELL.APP")
+            } else if (!terminal_installed && tag->size >= sizeof(*tag) + 8U + sizeof("SHELL.APP")
                 && strncmp(tag->name + 8U, "SHELL.APP", sizeof("SHELL.APP")) == 0) {
                 if (install_module(tag, "appinit:", "/APPS", PRISM_APP_FLAG_TERMINAL,
                         !terminal_installed) != 0) return -1;
                 terminal_modules |= 2;
+            } else if (!viewer_installed && tag->size >= sizeof(*tag) + 8U + sizeof("BMPVIEW.APP")
+                && strncmp(tag->name + 8U, "BMPVIEW.APP", sizeof("BMPVIEW.APP")) == 0) {
+                if (install_module(tag, "appinit:", "/APPS", PRISM_APP_FLAG_GUI,
+                        !viewer_installed) != 0) return -1;
+                viewer_module = 1;
             }
         }
         tag = (const BootModule*)((const uint8_t*)tag + ((tag->size + 7U) & ~7U));
     }
     if (!terminal_installed && (terminal_modules != 3
         || vfs_write_file("/DATA/TERM1", "1", 1U, 0) != 0)) return -1;
+    if (!viewer_installed && (!viewer_module || vfs_write_file("/DATA/BMP1", "1", 1U, 0) != 0)) return -1;
     if (install_desktop && (modules == 0 || vfs_rm("/DATA/DESKINIT") != 0)) return -1;
     return ensure_setup_marker();
 }

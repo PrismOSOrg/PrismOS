@@ -21,7 +21,7 @@ QEMU_FLAGS=-boot order=d -cdrom $(BUILD)/os.iso \
 	-drive file=$(QEMU_DISK_IMAGE),format=$(QEMU_DISK_FORMAT),if=ide,index=0,media=disk \
 	-monitor none $(QEMU_DISPLAY_FLAGS)
 
-.PHONY: all run run-serial run-serial-log run-vhdx run-secondary run-net run-net-serial run-ac97 run-piano check-disk-unmounted mount-disk unmount-disk mount-vhdx unmount-vhdx prismcc new-builtin test-ttf test-mouse test-first-boot test-console-buffer test-gui-icon test-gui-cells test-pty test-terminal-session test-terminal-emulator test-filesystem-service clean mac-build-image mac-build mac-run-build
+.PHONY: all run run-serial run-serial-log run-vhdx run-secondary run-net run-net-serial run-ac97 run-piano check-disk-unmounted mount-disk unmount-disk mount-vhdx unmount-vhdx prismcc new-builtin test-ttf test-mouse test-first-boot test-console-buffer test-gui-icon test-gui-cells test-gui-bitmap test-bmp test-pty test-terminal-session test-terminal-emulator test-filesystem-service clean mac-build-image mac-build mac-run-build
 .DELETE_ON_ERROR:
 
 ifeq ($(HOST_OS),Darwin)
@@ -139,7 +139,9 @@ $(BUILD)/app_runtime.o \
 $(BUILD)/bytecode_vm.o \
 $(BUILD)/gui_desktop.o \
 $(BUILD)/gui_cells.o \
+$(BUILD)/gui_bitmap.o \
 $(BUILD)/gui_icon.o \
+$(BUILD)/bmp.o \
 $(BUILD)/user_driver_vm.o \
 $(BUILD)/prismcc_runtime.o \
 $(BUILD)/help_app.o \
@@ -239,7 +241,8 @@ $(BUILD)/user_mode.o $(BUILD)/filesystem_service.o: src/platform/filesystem_prot
 $(BUILD)/blockdev.o $(BUILD)/partition_manager.o $(BUILD)/fat32.o $(BUILD)/vfs.o $(BUILD)/volume_context.o \
 $(BUILD)/process.o $(BUILD)/filesystem_service.o: src/filesystem/volume_context.h src/filesystem/blockdev.h \
 	src/filesystem/fat32/fat32.h src/filesystem/partition_manager.h
-$(BUILD)/gui_desktop.o $(BUILD)/gui_cells.o: src/apps/gui_protocol.h src/apps/gui_cells.h
+$(BUILD)/gui_desktop.o $(BUILD)/gui_cells.o $(BUILD)/gui_bitmap.o: src/apps/gui_protocol.h src/apps/gui_cells.h src/apps/gui_bitmap.h
+$(BUILD)/gui_desktop.o $(BUILD)/bmp.o: src/apps/bmp.h
 $(BUILD)/app_manager.o $(BUILD)/terminal_session_service.o: src/apps/app_format.h
 $(BUILD)/desktop_install.o: src/apps/app_loader.h src/apps/app_format.h
 
@@ -271,20 +274,31 @@ $(BUILD)/terminal_shell.bin: $(BUILD)/terminal_shell.elf
 $(BUILD)/gui_terminal.elf: $(BUILD)/gui_terminal.o $(BUILD)/gui_sdk.o $(BUILD)/gui_terminal_emulator.o boot/gui_app.ld
 	gcc -m32 -nostdlib -no-pie -Wl,--build-id=none -T boot/gui_app.ld $(BUILD)/gui_terminal.o $(BUILD)/gui_sdk.o $(BUILD)/gui_terminal_emulator.o -o $@
 
+$(BUILD)/gui_bmp_viewer.o: src/apps/bmp.h src/platform/process_client.h src/platform/process.h src/input/keyboard.h
+
+$(BUILD)/gui_bmp.o: src/apps/bmp.c src/apps/bmp.h | $(BUILD)
+	gcc $(CPPFLAGS) $(CFLAGS) -fno-asynchronous-unwind-tables -c $< -o $@
+
+$(BUILD)/gui_bmp_viewer.elf: $(BUILD)/gui_bmp_viewer.o $(BUILD)/gui_sdk.o $(BUILD)/gui_bmp.o boot/gui_app.ld
+	gcc -m32 -nostdlib -no-pie -Wl,--build-id=none -T boot/gui_app.ld $(BUILD)/gui_bmp_viewer.o $(BUILD)/gui_sdk.o $(BUILD)/gui_bmp.o -o $@
+
 $(BUILD)/gui_%.bin: $(BUILD)/gui_%.elf
 	objcopy -O binary $< $@
 
-$(BUILD)/APPS/TASKMNGR.APP: $(BUILD)/gui_task_manager.bin assets/images/taskmngr.icon | $(BUILD)/APPS
-	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=bytes.fromhex(open(sys.argv[3]).read()); assert len(icon)==44; open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "assets/images/taskmngr.icon"
+$(BUILD)/APPS/TASKMNGR.APP: $(BUILD)/gui_task_manager.bin assets/images/taskmngr.bmp | $(BUILD)/APPS
+	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=open(sys.argv[3],'rb').read(); open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "assets/images/taskmngr.bmp"
 
-$(BUILD)/APPS/FILEMNGR.APP: $(BUILD)/gui_file_manager.bin assets/images/filemngr.icon | $(BUILD)/APPS
-	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=bytes.fromhex(open(sys.argv[3]).read()); assert len(icon)==44; open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "assets/images/filemngr.icon"
+$(BUILD)/APPS/FILEMNGR.APP: $(BUILD)/gui_file_manager.bin assets/images/filemngr.bmp | $(BUILD)/APPS
+	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=open(sys.argv[3],'rb').read(); open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "assets/images/filemngr.bmp"
 
-$(BUILD)/APPS/SETTINGS.APP: $(BUILD)/gui_settings.bin assets/images/settings.icon | $(BUILD)/APPS
-	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=bytes.fromhex(open(sys.argv[3]).read()); assert len(icon)==44; open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "assets/images/settings.icon"
+$(BUILD)/APPS/SETTINGS.APP: $(BUILD)/gui_settings.bin assets/images/settings.bmp | $(BUILD)/APPS
+	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=open(sys.argv[3],'rb').read(); open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "assets/images/settings.bmp"
 
-$(BUILD)/APPS/TERMINAL.APP: $(BUILD)/gui_terminal.bin assets/images/terminal.icon | $(BUILD)/APPS
-	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=bytes.fromhex(open(sys.argv[3]).read()); assert len(icon)==44; open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "assets/images/terminal.icon"
+$(BUILD)/APPS/TERMINAL.APP: $(BUILD)/gui_terminal.bin assets/images/terminal.bmp | $(BUILD)/APPS
+	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=open(sys.argv[3],'rb').read(); open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "assets/images/terminal.bmp"
+
+$(BUILD)/APPS/BMPVIEW.APP: $(BUILD)/gui_bmp_viewer.bin assets/images/bmpview.bmp | $(BUILD)/APPS
+	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=open(sys.argv[3],'rb').read(); open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "assets/images/bmpview.bmp"
 
 $(BUILD)/APPS/SHELL.APP: $(BUILD)/terminal_shell.bin | $(BUILD)/APPS
 	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,4,0,len(data),0)+data)" "$<" "$@"
@@ -325,6 +339,18 @@ $(BUILD)/gui_cells_test: tests/gui_cells_test.c src/apps/gui_cells.c src/apps/gu
 
 test-gui-cells: $(BUILD)/gui_cells_test
 	$(BUILD)/gui_cells_test
+
+$(BUILD)/gui_bitmap_test: tests/gui_bitmap_test.c src/apps/gui_bitmap.c src/apps/gui_bitmap.h src/apps/gui_protocol.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/gui_bitmap_test.c src/apps/gui_bitmap.c -o $@
+
+test-gui-bitmap: $(BUILD)/gui_bitmap_test
+	$(BUILD)/gui_bitmap_test
+
+$(BUILD)/bmp_test: tests/bmp_test.c src/apps/bmp.c src/apps/bmp.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/bmp_test.c src/apps/bmp.c -o $@
+
+test-bmp: $(BUILD)/bmp_test
+	$(BUILD)/bmp_test
 
 $(BUILD)/filesystem_service_test: tests/filesystem_service_test.c src/platform/filesystem_service.c src/platform/filesystem_service.h src/platform/filesystem_protocol.h | $(BUILD)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/filesystem_service_test.c src/platform/filesystem_service.c -o $@
@@ -370,7 +396,7 @@ kernel.elf: $(KERNEL_OBJS) boot/linker.ld
 # ISO
 # -------------------------
 GUI_APP_OUTPUTS = $(BUILD)/APPS/TASKMNGR.APP $(BUILD)/APPS/FILEMNGR.APP $(BUILD)/APPS/SETTINGS.APP \
-	$(BUILD)/APPS/TERMINAL.APP $(BUILD)/APPS/SHELL.APP
+	$(BUILD)/APPS/TERMINAL.APP $(BUILD)/APPS/SHELL.APP $(BUILD)/APPS/BMPVIEW.APP
 
 os.iso: kernel.elf boot/grub.cfg $(GUI_APP_OUTPUTS)
 	mkdir -p $(ISO_DIR)/boot/grub $(ISO_DIR)/boot/apps

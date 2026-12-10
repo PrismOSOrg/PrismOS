@@ -259,12 +259,22 @@ components. Each app has a 16 KiB stack, a private writable page at
 so writable global variables are rejected at link time. Wrap the linked binary in the Prism app
 header with `PRISM_APP_FLAG_GUI` and place it in `/DESKTOP` to show and launch
 it without registration. To supply an icon, set the header's `reserved` field
-to the file offset immediately after the executable image, and append 44 bytes:
-`ICON`, two little-endian 32-bit RGB colors (foreground then background), and
-16 big-endian 16-bit bitmap rows, most significant bit first. The desktop
-scales this 16x16 icon; older packages without icon metadata use a generic
-file icon. See `assets/images/*.icon` and the Makefile packaging rules.
+to the file offset immediately after the executable image and append a complete
+uncompressed 24-bit or 32-bit BMP. Icons may be up to 256 pixels wide and 8192
+pixels tall; the desktop samples them to 16 by 16 pixels. Legacy 44-byte `ICON`
+metadata remains supported, and packages without a valid icon use a generic file
+icon. See `assets/images/*.bmp` and the Makefile packaging rules.
 The older shell applications still use their existing built-in mechanism.
+
+Open a `.BMP` file from the desktop or File Manager to launch the bitmap viewer.
+The viewer supports uncompressed 24-bit and 32-bit BMPs, including top-down
+images, up to 8192 by 8192 pixels. It ignores the unused fourth byte of 32-bit
+BI_RGB pixels and scales images to fit its 512-by-288-pixel surface. Compressed,
+indexed, and bitfield BMPs are not supported. The viewer is installed once as
+`/APPS/BMPVIEW.APP`; existing desktop apps are not overwritten on upgrade.
+Replace existing desktop `.APP` files with the corresponding files in
+`build/APPS` while the disk is not in use to receive the new icons and File
+Manager's BMP opening action.
 
 The basic TrueType renderer accepts UTF-8 and Unicode codepoints in format-4
 BMP character maps, and supports simple and XY-positioned composite outlines;
@@ -278,9 +288,11 @@ GUI apps can present a `GUI_COMPONENT_CELLS` surface and update its private
 nonempty horizontal span atomically; cells contain Unicode codepoints, RGB
 colors, and bold, underline, or inverse attributes. Cells are 8 by 16 pixels;
 glyphs missing from the bundled font are displayed as `?`. This is a fixed-size
-rendering interface, not a terminal emulator. Apps can opt into window resizing
-and receive resize events through the GUI protocol.
-Run `make test-ttf test-mouse test-console-buffer test-gui-icon test-gui-cells`
+rendering interface, not a terminal emulator. Apps can also present a
+`GUI_COMPONENT_BITMAP` surface, update RGB pixel spans with `GUI_SERVICE_BITMAP`,
+and read file segments through `GUI_SERVICE_READ_SEGMENT`. Apps can opt into
+window resizing and receive resize events through the GUI protocol.
+Run `make test-ttf test-mouse test-console-buffer test-gui-icon test-gui-cells test-gui-bitmap test-bmp`
 to exercise these rendering and input components.
 
 The kernel has an initial PTY transport in `src/platform/pty.h`. It provides

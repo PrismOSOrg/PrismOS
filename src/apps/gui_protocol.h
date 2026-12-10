@@ -14,6 +14,10 @@
 #define GUI_CELL_BOLD 0x01U
 #define GUI_CELL_UNDERLINE 0x02U
 #define GUI_CELL_INVERSE 0x04U
+#define GUI_BITMAP_WIDTH 512U
+#define GUI_BITMAP_HEIGHT 288U
+#define GUI_BITMAP_TRANSFER 128U
+#define GUI_FILE_SEGMENT_SIZE 16384U
 
 enum {
     GUI_SERVICE_POLL = 1,
@@ -34,13 +38,18 @@ enum {
     GUI_SERVICE_CELLS,
     GUI_SERVICE_CLOCK,
     GUI_SERVICE_WINDOW_INFO,
-    GUI_SERVICE_WINDOW_RESIZABLE
+    GUI_SERVICE_WINDOW_RESIZABLE,
+    GUI_SERVICE_BITMAP,
+    GUI_SERVICE_OPEN_FILE,
+    GUI_SERVICE_OPEN_ARGUMENT,
+    GUI_SERVICE_READ_SEGMENT
 };
 
 enum { GUI_EVENT_NONE = 0, GUI_EVENT_CLICK, GUI_EVENT_KEY, GUI_EVENT_REFRESH, GUI_EVENT_TASKS_CHANGED,
     GUI_EVENT_RESIZE };
 enum { GUI_COMPONENT_LABEL = 1, GUI_COMPONENT_BUTTON, GUI_COMPONENT_INPUT, GUI_COMPONENT_ROW,
-    GUI_COMPONENT_CELLS, GUI_COMPONENT_TAB, GUI_COMPONENT_TAB_ACTIVE, GUI_COMPONENT_TOOL };
+    GUI_COMPONENT_CELLS, GUI_COMPONENT_TAB, GUI_COMPONENT_TAB_ACTIVE, GUI_COMPONENT_TOOL,
+    GUI_COMPONENT_BITMAP };
 
 typedef struct {
     uint32_t codepoint, foreground, background;
@@ -55,6 +64,15 @@ typedef struct {
 typedef struct {
     GuiCell cells[GUI_CELL_ROWS][GUI_CELL_COLUMNS];
 } GuiCellGrid;
+
+typedef struct {
+    uint32_t row, column, count;
+    uint32_t pixels[GUI_BITMAP_TRANSFER];
+} GuiBitmapUpdate;
+
+typedef struct {
+    uint32_t pixels[GUI_BITMAP_HEIGHT][GUI_BITMAP_WIDTH];
+} GuiBitmap;
 
 typedef struct {
     uint32_t type, id;
@@ -105,5 +123,11 @@ typedef struct {
     uint32_t size, total;
     char content[256];
 } GuiFileContent;
+
+typedef struct {
+    char path[GUI_PATH_MAX];
+    uint32_t offset, size, total;
+    uint8_t data[GUI_FILE_SEGMENT_SIZE];
+} GuiFileSegment;
 
 #endif

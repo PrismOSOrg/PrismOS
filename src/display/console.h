@@ -1,6 +1,7 @@
 #ifndef PRISMOS_CONSOLE_H
 #define PRISMOS_CONSOLE_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 typedef enum

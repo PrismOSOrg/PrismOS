@@ -115,6 +115,15 @@ static void open_selected(FileManager* state) {
             } else gui_copy(state->message, "Cannot open GUI application.", sizeof(state->message));
             return;
         }
+        if (name_length >= 4U && state->selected.name[name_length - 4U] == '.'
+            && state->selected.name[name_length - 3U] == 'B'
+            && state->selected.name[name_length - 2U] == 'M'
+            && state->selected.name[name_length - 1U] == 'P') {
+            if (gui_call(GUI_SERVICE_OPEN_FILE, path, 0U) == 0)
+                gui_copy(state->message, "Bitmap opened.", sizeof(state->message));
+            else gui_copy(state->message, "Cannot open bitmap viewer.", sizeof(state->message));
+            return;
+        }
         gui_clear(&state->file, sizeof(state->file));
         gui_copy(state->file.path, path, sizeof(state->file.path));
         if (gui_call(GUI_SERVICE_READ_FILE, &state->file, 0U) != 0) {
