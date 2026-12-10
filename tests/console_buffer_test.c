@@ -99,6 +99,83 @@ static void check_full_hd_columns(void) {
     free(framebuffer);
 }
 
+static void check_blending(uint8_t bpp) {
+    uint8_t framebuffer[16U * 40U];
+    uint32_t pitch = 8U * bpp;
+    FramebufferInfo info = {(uintptr_t)framebuffer, 8U, 16U, pitch, bpp,
+        16U, 8U, 8U, 8U, 0U, 8U};
+    console_init(&info);
+    console_set_cursor_visible(0);
+    assert(console_begin_buffering() == 0);
+    console_fill_rgb_rect(0U, 0U, 8U, 16U, 0x0000FFU);
+    console_blend_rgb_pixel(1U, 0U, 0xFFFFFFU, 128U);
+    console_blend_rgb_pixel(2U, 0U, 0xFFFFFFU, 0U);
+    console_blend_rgb_pixel(3U, 0U, 0x123456U, 255U);
+    console_set_rgb_clip(4U, 0U, 1U, 1U);
+    console_blend_rgb_pixel(5U, 0U, 0xFFFFFFU, 128U);
+    console_reset_rgb_clip();
+    assert(framebuffer[1U * bpp] == 0U && framebuffer[1U * bpp + 1U] == 0U
+        && framebuffer[1U * bpp + 2U] == 0U);
+    console_present_rect(0U, 0U, 8U, 16U);
+    assert(framebuffer[1U * bpp] == 255U && framebuffer[1U * bpp + 1U] == 128U
+        && framebuffer[1U * bpp + 2U] == 128U);
+    assert(framebuffer[2U * bpp] == 255U && framebuffer[2U * bpp + 1U] == 0U
+        && framebuffer[2U * bpp + 2U] == 0U);
+    assert(framebuffer[3U * bpp] == 0x56U && framebuffer[3U * bpp + 1U] == 0x34U
+        && framebuffer[3U * bpp + 2U] == 0x12U);
+    assert(framebuffer[5U * bpp] == 255U && framebuffer[5U * bpp + 1U] == 0U);
+    console_end_buffering();
+}
+
+static void check_blending_rgb565(void) {
+    uint16_t framebuffer[8U * 16U];
+    FramebufferInfo info = {(uintptr_t)framebuffer, 8U, 16U, 16U, 2U,
+        11U, 5U, 5U, 6U, 0U, 5U};
+    console_init(&info);
+    console_set_cursor_visible(0);
+    console_fill_rgb_rect(0U, 0U, 8U, 16U, 0x0000FFU);
+    console_blend_rgb_pixel(0U, 0U, 0xFFFFFFU, 128U);
+    assert(framebuffer[0] == 0x841FU);
+}
+
+static void check_rounded_rect(void) {
+    uint32_t framebuffer[20U * 16U];
+    uint32_t corner_reference;
+    FramebufferInfo info = {(uintptr_t)framebuffer, 20U, 16U, 80U, 4U,
+        16U, 8U, 8U, 8U, 0U, 8U};
+    int partial = 0;
+    console_init(&info);
+    console_set_cursor_visible(0);
+    console_fill_rgb_rect(0U, 0U, 20U, 16U, 0x112233U);
+    console_fill_rgb_round_rect(1U, 1U, 14U, 12U, 4U, 0xFFFFFFU);
+    assert(framebuffer[1U * 20U + 1U] == 0x112233U);
+    assert(framebuffer[6U * 20U + 7U] == 0xFFFFFFU);
+    for (uint32_t y = 0U; y < 4U; y++) {
+        for (uint32_t x = 0U; x < 4U; x++) {
+            uint32_t color = framebuffer[(1U + y) * 20U + 1U + x];
+            assert(color == framebuffer[(1U + y) * 20U + 14U - x]);
+            assert(color == framebuffer[(12U - y) * 20U + 1U + x]);
+            if (color != 0x112233U && color != 0xFFFFFFU) partial = 1;
+        }
+    }
+    assert(partial);
+    corner_reference = framebuffer[2U * 20U + 2U];
+    console_fill_rgb_rect(0U, 0U, 20U, 16U, 0x112233U);
+    console_set_rgb_clip(5U, 3U, 4U, 4U);
+    console_fill_rgb_round_rect(1U, 1U, 14U, 12U, 4U, 0xFFFFFFU);
+    console_reset_rgb_clip();
+    assert(framebuffer[3U * 20U + 5U] == 0xFFFFFFU);
+    assert(framebuffer[3U * 20U + 4U] == 0x112233U);
+    assert(framebuffer[7U * 20U + 5U] == 0x112233U);
+    console_fill_rgb_rect(0U, 0U, 20U, 16U, 0x112233U);
+    console_fill_rgb_round_rect(18U, 14U, 14U, 12U, 4U, 0xFFFFFFU);
+    assert(framebuffer[15U * 20U + 19U] == corner_reference);
+    console_fill_rgb_round_rect(0U, 0U, 1U, 1U, 32U, 0xFFFFFFU);
+    assert(framebuffer[0] == 0xFFFFFFU);
+    console_fill_rgb_round_rect(0xFFFFFFFFU, 0U, 10U, 10U, 4U, 0xFFFFFFU);
+    assert(framebuffer[1] == 0x112233U);
+}
+
 int main(void) {
     check_format(4U, 132U);
     check_format(3U, 97U);
@@ -108,5 +185,9 @@ int main(void) {
     fail_allocation = 0;
     check_resize();
     check_full_hd_columns();
+    check_blending(3U);
+    check_blending(4U);
+    check_blending_rgb565();
+    check_rounded_rect();
     return 0;
 }

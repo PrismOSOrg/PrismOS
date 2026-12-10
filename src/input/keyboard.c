@@ -74,7 +74,8 @@ static void keyboard_irq_handler(registers_t *regs)
 
     static int extended_prefix = 0;
     static int shift_pressed   = 0;
-    static int ctrl_pressed    = 0;
+    static int left_ctrl       = 0;
+    static int right_ctrl      = 0;
     static int alt_pressed     = 0;
     static int caps_lock       = 0;
     static int first_invocation = 1;
@@ -104,8 +105,9 @@ static void keyboard_irq_handler(registers_t *regs)
         if (key == 42 || key == 54) { /* left/right shift */
             shift_pressed = 0;
         }
-        if (key == 29) { /* left/right control */
-            ctrl_pressed = 0;
+        if (key == 29) {
+            if (extended_prefix) right_ctrl = 0;
+            else left_ctrl = 0;
         }
         if (key == 56) { /* left/right alt */
             alt_pressed = 0;
@@ -120,9 +122,13 @@ static void keyboard_irq_handler(registers_t *regs)
             alt_pressed = 1;
             return;
         }
+        if (scancode == 0x1D) {
+            right_ctrl = 1;
+            return;
+        }
         KeyEvent ev = {KEY_EVENT_NONE, 0, 0};
         ev.modifiers = (uint8_t)((shift_pressed ? KEY_MOD_SHIFT : 0U)
-            | (ctrl_pressed ? KEY_MOD_CTRL : 0U)
+            | ((left_ctrl || right_ctrl) ? KEY_MOD_CTRL : 0U)
             | (alt_pressed ? KEY_MOD_ALT : 0U));
         switch (scancode) {
             case 0x48: ev.type = KEY_EVENT_UP;     break;
@@ -140,22 +146,24 @@ static void keyboard_irq_handler(registers_t *regs)
 
     kb_key_pressed[scancode] = 1U;
     if (scancode == 42 || scancode == 54) { shift_pressed = 1; return; }
-    if (scancode == 29) { ctrl_pressed = 1; return; }
+    if (scancode == 29) { left_ctrl = 1; return; }
     if (scancode == 56) { alt_pressed = 1; return; }
     if (scancode == 58) { caps_lock = !caps_lock; return; }
-    if (scancode == 14) { kb_queue_push((KeyEvent){KEY_EVENT_BACKSPACE, 0, 0}); return; }
-    if (scancode == 28) { kb_queue_push((KeyEvent){KEY_EVENT_ENTER, 0, 0}); return; }
+    uint8_t modifiers = (uint8_t)((shift_pressed ? KEY_MOD_SHIFT : 0U)
+        | ((left_ctrl || right_ctrl) ? KEY_MOD_CTRL : 0U) | (alt_pressed ? KEY_MOD_ALT : 0U));
+    if (scancode == 14) { kb_queue_push((KeyEvent){KEY_EVENT_BACKSPACE, 0, modifiers}); return; }
+    if (scancode == 28) { kb_queue_push((KeyEvent){KEY_EVENT_ENTER, 0, modifiers}); return; }
     if (scancode >= 128 || keyboard_map[scancode] == 0) { return; }
 
     char character = shift_pressed ? keyboard_shift_map[scancode] : keyboard_map[scancode];
 
-    if (ctrl_pressed && (character == 'c' || character == 'C')) {
-        kb_queue_push((KeyEvent){KEY_EVENT_COPY, 0, KEY_MOD_CTRL});
+    if ((left_ctrl || right_ctrl) && (character == 'c' || character == 'C')) {
+        kb_queue_push((KeyEvent){KEY_EVENT_COPY, 0, modifiers});
         return;
     }
 
-    if (ctrl_pressed && (character == 'v' || character == 'V')) {
-        kb_queue_push((KeyEvent){KEY_EVENT_PASTE, 0, KEY_MOD_CTRL});
+    if ((left_ctrl || right_ctrl) && (character == 'v' || character == 'V')) {
+        kb_queue_push((KeyEvent){KEY_EVENT_PASTE, 0, modifiers});
         return;
     }
     if (caps_lock && character >= 'a' && character <= 'z') {
@@ -164,10 +172,7 @@ static void keyboard_irq_handler(registers_t *regs)
         character = (char)(character - 'A' + 'a');
     }
 
-    kb_queue_push((KeyEvent){KEY_EVENT_CHARACTER, character,
-        (uint8_t)((shift_pressed ? KEY_MOD_SHIFT : 0U)
-            | (ctrl_pressed ? KEY_MOD_CTRL : 0U)
-            | (alt_pressed ? KEY_MOD_ALT : 0U))});
+    kb_queue_push((KeyEvent){KEY_EVENT_CHARACTER, character, modifiers});
 }
 
 /* -------------------------------------------------------------------------

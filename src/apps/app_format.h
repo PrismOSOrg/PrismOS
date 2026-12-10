@@ -7,6 +7,7 @@
 #define PRISM_APP_FORMAT_VERSION 1U
 #define PRISM_APP_FLAG_DRIVER 0x0001U
 #define PRISM_APP_FLAG_GUI 0x0002U
+#define PRISM_APP_FLAG_TERMINAL 0x0004U
 
 typedef struct {
     uint32_t magic;

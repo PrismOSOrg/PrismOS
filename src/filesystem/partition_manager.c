@@ -16,6 +16,20 @@ static partition_info_t partitions[PARTITION_MANAGER_MAX_PARTITIONS];
 static uint32_t partition_count;
 static int superfloppy;
 
+void partition_context_capture(partition_context_t* context) {
+    for (uint32_t i = 0U; i < PARTITION_MANAGER_MAX_PARTITIONS; i++)
+        context->partitions[i] = partitions[i];
+    context->count = partition_count;
+    context->superfloppy = superfloppy;
+}
+
+void partition_context_restore(const partition_context_t* context) {
+    for (uint32_t i = 0U; i < PARTITION_MANAGER_MAX_PARTITIONS; i++)
+        partitions[i] = context->partitions[i];
+    partition_count = context->count;
+    superfloppy = context->superfloppy;
+}
+
 static uint16_t read_u16le(const uint8_t* data) {
     return (uint16_t)data[0] | ((uint16_t)data[1] << 8);
 }

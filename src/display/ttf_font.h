@@ -20,9 +20,11 @@ typedef struct {
 /* Supports format-4 character maps and bounded TrueType outlines. */
 int ttf_font_init(TtfFont* font, const uint8_t* data, uint32_t size);
 
-/* Draw ASCII text at x, top using a solid background for antialiased edges.
- * Returns -1 for malformed fonts, unsupported glyphs, or unsupported sizes. */
+/* Draw UTF-8 text or one Unicode codepoint, using the font's format-4 BMP map.
+ * Returns -1 for malformed input, unsupported glyphs, or unsupported sizes. */
 int ttf_font_draw_text(const TtfFont* font, const char* text, int x, int top,
-    uint32_t pixel_size, uint32_t color, uint32_t background);
+    uint32_t pixel_size, uint32_t color);
+int ttf_font_draw_codepoint(const TtfFont* font, uint32_t codepoint, int x, int top,
+    uint32_t pixel_size, uint32_t color);
 
 #endif

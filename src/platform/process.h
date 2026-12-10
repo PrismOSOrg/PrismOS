@@ -2,11 +2,15 @@
 #define PRISMOS_PLATFORM_PROCESS_H
 
 #include <stdint.h>
+#include "filesystem/volume_context.h"
 
 #define PROCESS_DATA_ADDRESS 0x403FB000U
 #define PROCESS_DATA_SIZE 4096U
 #define PROCESS_IMAGE_ADDRESS 0x40100000U
-#define PROCESS_MAX 4U
+#define PROCESS_HEAP_ADDRESS 0x40200000U
+#define PROCESS_HEAP_MAX_PAGES 256U
+#define PROCESS_HEAP_SYSCALL_NUMBER 6U
+#define PROCESS_MAX 12U
 
 typedef enum {
     PROCESS_FREE = 0,
@@ -38,5 +42,7 @@ void process_set_service_handler(ProcessServiceHandler handler);
 int32_t process_dispatch_service(uint32_t pid, uint32_t operation, uint32_t argument1, uint32_t argument2);
 int process_copy_from(uint32_t pid, void* destination, uint32_t source, uint32_t length);
 int process_copy_to(uint32_t pid, uint32_t destination, const void* source, uint32_t length);
+int process_heap_expand(uint32_t pid, uint32_t pages);
+volume_context_t* process_volume_context(uint32_t pid);
 
 #endif

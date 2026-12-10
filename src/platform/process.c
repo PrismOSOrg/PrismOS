@@ -1,4 +1,6 @@
 #include "platform/process.h"
+#include "platform/pty.h"
+#include "platform/terminal_session.h"
 
 #include "debug/log.h"
 #include "memory/paging.h"
@@ -17,10 +19,13 @@ typedef struct {
     ProcessInfo info;
     paging_user_space_t space;
     user_mode_context_t mode;
+    volume_context_t volume;
     void* image;
     void* data;
     void* user_stack;
     void* kernel_stack;
+    void* heap[PROCESS_HEAP_MAX_PAGES];
+    uint32_t heap_pages;
     uint32_t image_pages;
     uint32_t entry;
     uint8_t has_space;
@@ -47,6 +52,8 @@ static void release_resources(Process* process) {
     if (process->data != 0) pmm_free_page(process->data);
     if (process->user_stack != 0) pmm_free_pages(process->user_stack, PROCESS_USER_STACK_PAGES);
     if (process->kernel_stack != 0) pmm_free_pages(process->kernel_stack, PROCESS_KERNEL_STACK_PAGES);
+    for (uint32_t i = 0U; i < process->heap_pages; i++) pmm_free_page(process->heap[i]);
+    process->heap_pages = 0U;
     process->has_space = 0U;
     process->image = 0;
     process->data = 0;
@@ -77,7 +84,7 @@ int process_create(const uint8_t* image, uint32_t size, uint32_t entry_offset, u
     }
     pages = (size + PAGE_SIZE - 1U) / PAGE_SIZE;
     if (code_end > PROCESS_IMAGE_ADDRESS
-        || pages > (PROCESS_DATA_ADDRESS - PROCESS_IMAGE_ADDRESS) / PAGE_SIZE) {
+        || pages > (PROCESS_HEAP_ADDRESS - PROCESS_IMAGE_ADDRESS) / PAGE_SIZE) {
         ERROR_LOG("process image exceeds the user address space");
         return -1;
     }
@@ -92,6 +99,7 @@ int process_create(const uint8_t* image, uint32_t size, uint32_t entry_offset, u
         return -1;
     }
     zero_bytes(process, sizeof(*process));
+    volume_context_capture(&process->volume);
     process->image_pages = pages;
     process->image = pmm_alloc_pages_below(pages, PROCESS_PHYSICAL_LIMIT);
     process->data = pmm_alloc_pages_below(1U, PROCESS_PHYSICAL_LIMIT);
@@ -172,9 +180,53 @@ int process_copy_to(uint32_t pid, uint32_t destination, const void* source, uint
     return paging_user_space_copy_to(&process->space, destination, source, length);
 }
 
+int process_heap_expand(uint32_t pid, uint32_t pages) {
+    Process* process = find_process(pid);
+    uint32_t previous;
+    if (process == 0 || process->info.state != PROCESS_RUNNING
+        || pages > PROCESS_HEAP_MAX_PAGES || pages < process->heap_pages) return -1;
+    previous = process->heap_pages;
+    while (process->heap_pages < pages) {
+        void* page = pmm_alloc_pages_below(1U, PROCESS_PHYSICAL_LIMIT);
+        if (page == 0) goto rollback;
+        zero_bytes(page, PAGE_SIZE);
+        if (paging_user_space_map(&process->space,
+                PROCESS_HEAP_ADDRESS + process->heap_pages * PAGE_SIZE,
+                (uint32_t)(uintptr_t)page, PAGING_FLAG_READ_WRITE) != 0) {
+            pmm_free_page(page);
+            goto rollback;
+        }
+        process->heap[process->heap_pages++] = page;
+    }
+    return 0;
+
+rollback:
+    while (process->heap_pages > previous) {
+        uint32_t index = process->heap_pages - 1U;
+        if (paging_user_space_unmap(&process->space, PROCESS_HEAP_ADDRESS + index * PAGE_SIZE) != 0) {
+            ERROR_LOG("could not roll back process heap mapping");
+            return -1;
+        }
+        pmm_free_page(process->heap[index]);
+        process->heap[index] = 0;
+        process->heap_pages--;
+    }
+    return -1;
+}
+
+volume_context_t* process_volume_context(uint32_t pid) {
+    Process* process = find_process(pid);
+    return process != 0 && process->info.state == PROCESS_RUNNING ? &process->volume : 0;
+}
+
 int process_kill(uint32_t pid) {
     Process* process = find_process(pid);
     if (process == 0 || process->info.state == PROCESS_RUNNING) return -1;
+    if (terminal_session_close_owner(pid) != 0) {
+        ERROR_LOG("could not close owned terminal sessions");
+        return -1;
+    }
+    pty_close_process(pid);
     release_resources(process);
     zero_bytes(process, sizeof(*process));
     return 0;
@@ -189,6 +241,9 @@ int process_schedule(void) {
         if (process->info.state != PROCESS_READY) continue;
         if (paging_user_space_activate(&process->space) != 0) {
             ERROR_LOG("process address space activation failed");
+            if (terminal_session_close_owner(process->info.pid) != 0)
+                ERROR_LOG("could not close owned terminal sessions");
+            pty_close_process(process->info.pid);
             release_resources(process);
             process->info.exit_status = -1;
             process->info.state = PROCESS_EXITED;
@@ -213,6 +268,9 @@ int process_schedule(void) {
             if (status == -2 && !expected_test_fault) {
                 ERROR_LOG("process terminated after a user-mode exception");
             }
+            if (terminal_session_close_owner(process->info.pid) != 0)
+                ERROR_LOG("could not close owned terminal sessions");
+            pty_close_process(process->info.pid);
             release_resources(process);
             process->info.exit_status = status;
             process->info.state = PROCESS_EXITED;
@@ -236,11 +294,34 @@ int process_self_test(void) {
         0xB8U, 2U, 0U, 0U, 0U, 0xCDU, 0x80U,
         0xB8U, 1U, 0U, 0U, 0U, 0xBBU, 43U, 0U, 0U, 0U, 0xCDU, 0x80U
     };
-    uint32_t a = 0U, b = 0U, value;
+    static const uint8_t pty_writer[] = {
+        0xB8U, TERMINAL_SESSION_SYSCALL_NUMBER, 0U, 0U, 0U,
+        0xBBU, TERMINAL_SESSION_SELF, 0U, 0U, 0U,
+        0xB9U, 0x80U, 0xB0U, 0x3FU, 0x40U, 0xCDU, 0x80U,
+        0xA1U, 0x80U, 0xB0U, 0x3FU, 0x40U,
+        0xA3U, 0U, 0xB0U, 0x3FU, 0x40U,
+        0xB8U, PTY_SYSCALL_NUMBER, 0U, 0U, 0U, 0xBBU, PTY_OP_WRITE, 0U, 0U, 0U,
+        0xB9U, 0U, 0xB0U, 0x3FU, 0x40U, 0xCDU, 0x80U,
+        0x89U, 0xC3U, 0xB8U, 1U, 0U, 0U, 0U, 0xCDU, 0x80U
+    };
+    static const uint8_t heap_program[] = {
+        0xB8U, PROCESS_HEAP_SYSCALL_NUMBER, 0U, 0U, 0U, 0xBBU, 2U, 0U, 0U, 0U, 0xCDU, 0x80U,
+        0xC7U, 0x05U, 0U, 0U, 0x20U, 0x40U, 0x78U, 0x56U, 0x34U, 0x12U,
+        0xC7U, 0x05U, 0U, 0x10U, 0x20U, 0x40U, 0xF0U, 0xDEU, 0xBCU, 0x9AU,
+        0xB8U, 2U, 0U, 0U, 0U, 0xCDU, 0x80U,
+        0xB8U, 1U, 0U, 0U, 0U, 0xBBU, 44U, 0U, 0U, 0U, 0xCDU, 0x80U
+    };
+    static const uint8_t heap_invalid[] = {
+        0xB8U, PROCESS_HEAP_SYSCALL_NUMBER, 0U, 0U, 0U, 0xBBU, 1U, 1U, 0U, 0U, 0xCDU, 0x80U,
+        0x89U, 0xC3U, 0xB8U, 1U, 0U, 0U, 0U, 0xCDU, 0x80U
+    };
+    uint32_t a = 0U, b = 0U, value, pty_id;
     uint32_t free_pages = pmm_get_stats()->free_pages;
     Process* first;
     Process* second;
     ProcessInfo info;
+    PtyRequest* request;
+    uint8_t received[2];
     int result = -1;
 
     if (process_create(counter, sizeof(counter), 0U, &a) != 0
@@ -275,6 +356,47 @@ int process_self_test(void) {
     if (process_create(floating_point_program, sizeof(floating_point_program), 0U, &a) != 0
         || process_schedule() != 1 || process_get_info(a, &info) != 0
         || info.state != PROCESS_EXITED || info.exit_status != -2) goto done;
+    if (process_kill(a) != 0) goto done;
+    a = 0U;
+    expected_test_fault = 0;
+    if (process_create(counter, sizeof(counter), 0U, &b) != 0
+        || terminal_session_open(b, pty_writer, sizeof(pty_writer), 0U,
+            80U, 25U, &pty_id, &a) != 0) goto done;
+    first = find_process(a);
+    request = (PtyRequest*)first->data;
+    *request = (PtyRequest){0U, PROCESS_DATA_ADDRESS + 64U, 2U, 0U, 0U};
+    ((uint8_t*)first->data)[64] = 'O';
+    ((uint8_t*)first->data)[65] = 'K';
+    for (uint32_t attempt = 0U; attempt < PROCESS_MAX && first->info.state != PROCESS_EXITED; attempt++) {
+        if (process_schedule() != 1) goto done;
+    }
+    if (process_get_info(a, &info) != 0 || info.state != PROCESS_EXITED || info.exit_status != 2
+        || pty_read(pty_id, b, received, sizeof(received)) != 2
+        || received[0] != 'O' || received[1] != 'K'
+        || pty_read(pty_id, b, received, sizeof(received)) != PTY_HANGUP) goto done;
+    if (terminal_session_close(b, pty_id) != 0) goto done;
+    a = 0U;
+    if (terminal_session_open(b, counter, sizeof(counter), 0U, 80U, 25U, &pty_id, &a) != 0
+        || process_kill(b) != 0 || process_get_info(a, &info) == 0) goto done;
+    a = 0U; b = 0U;
+    if (process_create(heap_program, sizeof(heap_program), 0U, &a) != 0
+        || process_create(heap_program, sizeof(heap_program), 0U, &b) != 0
+        || process_schedule() != 1 || process_schedule() != 1) goto done;
+    first = find_process(a);
+    second = find_process(b);
+    if (first->info.state != PROCESS_READY || second->info.state != PROCESS_READY
+        || first->heap_pages != 2U || second->heap_pages != 2U
+        || first->heap[0] == second->heap[0]
+        || *(uint32_t*)first->heap[0] != 0x12345678U || *(uint32_t*)first->heap[1] != 0x9ABCDEF0U
+        || *(uint32_t*)second->heap[0] != 0x12345678U || *(uint32_t*)second->heap[1] != 0x9ABCDEF0U)
+        goto done;
+    *(uint32_t*)first->heap[0] = 0U;
+    if (*(uint32_t*)second->heap[0] != 0x12345678U
+        || process_kill(a) != 0 || process_kill(b) != 0) goto done;
+    a = 0U; b = 0U;
+    if (process_create(heap_invalid, sizeof(heap_invalid), 0U, &a) != 0
+        || process_schedule() != 1 || process_get_info(a, &info) != 0
+        || info.state != PROCESS_EXITED || info.exit_status != -1) goto done;
     result = 0;
 done:
     expected_test_fault = 0;

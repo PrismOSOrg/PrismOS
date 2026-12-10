@@ -24,17 +24,20 @@ static uint32_t edge_count;
 
 typedef struct {
     int32_t x, y, advance;
+    uint32_t codepoint;
     uint8_t width, height, valid;
     uint8_t coverage[TTF_CACHE_DIMENSION * TTF_CACHE_DIMENSION];
 } CachedGlyph;
 
-static CachedGlyph glyph_cache[2][128];
+static CachedGlyph glyph_cache[3][128];
+static CachedGlyph unicode_cache[64];
 static const uint8_t* cached_font_data;
 static uint32_t cached_font_size;
 
 static void clear_glyph_cache(void) {
-    for (uint32_t size = 0U; size < 2U; size++)
+    for (uint32_t size = 0U; size < 3U; size++)
         for (uint32_t c = 0U; c < 128U; c++) glyph_cache[size][c].valid = 0U;
+    for (uint32_t i = 0U; i < 64U; i++) unicode_cache[i].valid = 0U;
     cached_font_data = 0;
     cached_font_size = 0U;
 }
@@ -126,7 +129,7 @@ int ttf_font_init(TtfFont* font, const uint8_t* data, uint32_t size) {
     return -1;
 }
 
-static int glyph_index(const TtfFont* font, uint8_t character, uint16_t* glyph) {
+static int glyph_index(const TtfFont* font, uint16_t character, uint16_t* glyph) {
     const uint8_t* cmap = font->data + font->cmap.offset;
     uint32_t segments = be16(cmap + 6U) / 2U;
     if (segments == 0U || (be16(cmap + 6U) & 1U) != 0U
@@ -379,36 +382,52 @@ static int sample_inside(int32_t x, int32_t y) {
     return winding != 0;
 }
 
-static uint32_t blend(uint32_t fg, uint32_t bg, uint32_t coverage) {
-    uint32_t result = 0U;
-    for (uint32_t shift = 0U; shift < 24U; shift += 8U) {
-        uint32_t a = (fg >> shift) & 255U;
-        uint32_t b = (bg >> shift) & 255U;
-        result |= ((a * coverage + b * (4U - coverage) + 2U) / 4U) << shift;
-    }
-    return result;
-}
-
-int ttf_font_draw_text(const TtfFont* font, const char* text, int x, int top,
-    uint32_t pixel_size, uint32_t color, uint32_t background) {
+static int draw_codepoints(const TtfFont* font, const char* text, uint32_t codepoint,
+    int x, int top, uint32_t pixel_size, uint32_t color) {
     int32_t baseline;
-    uint32_t colors[5];
-    if (font == 0 || font->data == 0 || text == 0 || pixel_size == 0U || pixel_size > 64U
+    if (font == 0 || font->data == 0 || pixel_size == 0U || pixel_size > 64U
         || x < 0 || top < 0 || x > 1000000 || top > 1000000) return -1;
     baseline = top + (font->ascender * (int32_t)pixel_size) / font->units_per_em;
-    for (uint32_t i = 1U; i <= 4U; i++) colors[i] = blend(color, background, i);
     if (cached_font_data != font->data || cached_font_size != font->size) {
         clear_glyph_cache();
         cached_font_data = font->data;
         cached_font_size = font->size;
     }
-    for (const unsigned char* p = (const unsigned char*)text; *p != 0U; p++) {
+    const unsigned char* p = (const unsigned char*)text;
+    for (;;) {
         uint16_t glyph;
         uint32_t metric;
         CachedGlyph* cached = 0;
-        if (*p > 127U) return -1;
-        if (pixel_size == 14U || pixel_size == 16U)
-            cached = &glyph_cache[pixel_size == 14U ? 0U : 1U][*p];
+        if (p != 0) {
+            uint32_t minimum, remaining;
+            uint8_t first = *p++;
+            if (first == 0U) break;
+            if (first < 0x80U) {
+                codepoint = first;
+                remaining = 0U;
+                minimum = 0U;
+            } else if (first >= 0xC2U && first <= 0xDFU) {
+                codepoint = first & 0x1FU; remaining = 1U; minimum = 0x80U;
+            } else if (first >= 0xE0U && first <= 0xEFU) {
+                codepoint = first & 0x0FU; remaining = 2U; minimum = 0x800U;
+            } else if (first >= 0xF0U && first <= 0xF4U) {
+                codepoint = first & 0x07U; remaining = 3U; minimum = 0x10000U;
+            } else return -1;
+            while (remaining-- != 0U) {
+                uint8_t next = *p++;
+                if ((next & 0xC0U) != 0x80U) return -1;
+                codepoint = (codepoint << 6) | (next & 0x3FU);
+            }
+            if (codepoint < minimum) return -1;
+        }
+        if (codepoint > 0xFFFFU || (codepoint >= 0xD800U && codepoint <= 0xDFFFU)) return -1;
+        if (codepoint < 128U && (pixel_size == 12U || pixel_size == 14U || pixel_size == 16U))
+            cached = &glyph_cache[(pixel_size - 12U) / 2U][codepoint];
+        else if (codepoint >= 128U && pixel_size == 14U) {
+            cached = &unicode_cache[codepoint % 64U];
+            if (cached->codepoint != codepoint) cached->valid = 0U;
+            cached->codepoint = codepoint;
+        }
         if (cached != 0 && cached->valid) {
             for (uint32_t row = 0U; row < cached->height; row++) {
                 for (uint32_t col = 0U; col < cached->width; col++) {
@@ -416,14 +435,16 @@ int ttf_font_draw_text(const TtfFont* font, const char* text, int x, int top,
                     int32_t px = x + cached->x + (int32_t)col;
                     int32_t py = baseline + cached->y + (int32_t)row;
                     if (coverage != 0U && px >= 0 && py >= 0)
-                        console_draw_rgb_pixel((uint32_t)px, (uint32_t)py, colors[coverage]);
+                        console_blend_rgb_pixel((uint32_t)px, (uint32_t)py, color,
+                            (uint8_t)((coverage * 255U + 8U) / 16U));
                 }
             }
             x += cached->advance;
             if (x > 1000000) return -1;
+            if (p == 0) break;
             continue;
         }
-        if (glyph_index(font, *p, &glyph) != 0
+        if (glyph_index(font, (uint16_t)codepoint, &glyph) != 0
             || load_outline(font, glyph, pixel_size) != 0) return -1;
         metric = glyph < font->horizontal_metrics ? glyph : font->horizontal_metrics - 1U;
         int32_t advance = ((int32_t)be16(font->data + font->hmtx.offset + metric * 4U)
@@ -460,8 +481,8 @@ int ttf_font_draw_text(const TtfFont* font, const char* text, int x, int top,
             for (int32_t py = top_edge; py <= bottom; py++) {
                 for (int32_t px = left; px <= right; px++) {
                     uint32_t coverage = 0U;
-                    for (int32_t sy = 16; sy <= 48; sy += 32) {
-                        for (int32_t sx = 16; sx <= 48; sx += 32) {
+                    for (int32_t sy = 8; sy <= 56; sy += 16) {
+                        for (int32_t sx = 8; sx <= 56; sx += 16) {
                             coverage += (uint32_t)sample_inside(px * 64 + sx, py * 64 + sy);
                         }
                     }
@@ -469,8 +490,8 @@ int ttf_font_draw_text(const TtfFont* font, const char* text, int x, int top,
                         cached->coverage[(uint32_t)(py - top_edge) * TTF_CACHE_DIMENSION
                             + (uint32_t)(px - left)] = (uint8_t)coverage;
                     if (coverage != 0U && x + px >= 0 && baseline + py >= 0) {
-                        console_draw_rgb_pixel((uint32_t)(x + px), (uint32_t)(baseline + py),
-                            colors[coverage]);
+                        console_blend_rgb_pixel((uint32_t)(x + px), (uint32_t)(baseline + py),
+                            color, (uint8_t)((coverage * 255U + 8U) / 16U));
                     }
                 }
             }
@@ -478,6 +499,18 @@ int ttf_font_draw_text(const TtfFont* font, const char* text, int x, int top,
         if (cached != 0) cached->valid = 1U;
         x += advance;
         if (x > 1000000) return -1;
+        if (p == 0) break;
     }
     return 0;
+}
+
+int ttf_font_draw_text(const TtfFont* font, const char* text, int x, int top,
+    uint32_t pixel_size, uint32_t color) {
+    if (text == 0) return -1;
+    return draw_codepoints(font, text, 0U, x, top, pixel_size, color);
+}
+
+int ttf_font_draw_codepoint(const TtfFont* font, uint32_t codepoint, int x, int top,
+    uint32_t pixel_size, uint32_t color) {
+    return draw_codepoints(font, 0, codepoint, x, top, pixel_size, color);
 }

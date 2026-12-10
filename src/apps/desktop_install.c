@@ -36,10 +36,10 @@ static uint32_t read32(const uint8_t* bytes) {
         | ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
 }
 
-static int install_module(const BootModule* module) {
-    const char* prefix = "desktop:";
+static int install_module(const BootModule* module, const char* prefix,
+    const char* directory, uint16_t flags) {
     char path[23];
-    uint32_t length = 0U, size;
+    uint32_t length = 0U, size, directory_length = 0U;
     int exists;
     const uint8_t* bytes;
     if (module->size < sizeof(*module) + 10U || module->end <= module->start
@@ -54,10 +54,13 @@ static int install_module(const BootModule* module) {
     if (length < 5U || 16U + 8U + length >= module->size
         || module->name[8U + length] != '\0'
         || strcmp(module->name + 8U + length - 4U, ".APP") != 0) return -1;
-    memcpy(path, "/DESKTOP/", 9U);
-    memcpy(path + 9U, module->name + 8U, length);
-    path[9U + length] = '\0';
-    if (entry_exists("/DESKTOP", module->name + 8U, &exists) != 0) return -1;
+    while (directory[directory_length] != '\0') directory_length++;
+    if (directory_length + length + 2U > sizeof(path)) return -1;
+    memcpy(path, directory, directory_length);
+    path[directory_length++] = '/';
+    memcpy(path + directory_length, module->name + 8U, length);
+    path[directory_length + length] = '\0';
+    if (entry_exists(directory, module->name + 8U, &exists) != 0) return -1;
     if (exists) return 0;
     size = module->end - module->start;
     if (size < PRISM_APP_HEADER_SIZE || size > 96U * 1024U
@@ -68,7 +71,7 @@ static int install_module(const BootModule* module) {
     }
     bytes = (const uint8_t*)(uintptr_t)module->start;
     if (read32(bytes) != PRISM_APP_MAGIC || bytes[4] != PRISM_APP_FORMAT_VERSION
-        || bytes[5] != 0U || bytes[6] != PRISM_APP_FLAG_GUI || bytes[7] != 0U
+        || bytes[5] != 0U || bytes[6] != flags || bytes[7] != 0U
         || read32(bytes + 12U) > size - PRISM_APP_HEADER_SIZE
         || read32(bytes + 8U) >= read32(bytes + 12U)) return -1;
     return vfs_write_file(path, (const char*)bytes, size, 0);
@@ -78,27 +81,43 @@ int desktop_install_defaults(const void* boot_info) {
     const uint8_t* info = boot_info;
     const uint8_t* end;
     const BootModule* tag;
-    int desktop_exists, pending, modules = 0, is_directory;
+    int desktop_exists, pending, modules = 0, is_directory, terminal_installed, terminal_modules = 0;
+    int install_desktop;
     if (info == 0 || entry_exists("/", "DESKTOP", &desktop_exists) != 0
-        || entry_exists("/DATA", "DESKINIT", &pending) != 0) return -1;
+        || entry_exists("/DATA", "DESKINIT", &pending) != 0
+        || entry_exists("/DATA", "TERM1", &terminal_installed) != 0) return -1;
     if (desktop_exists && (vfs_path_is_dir("/DESKTOP", &is_directory) != 0 || !is_directory)) return -1;
-    if (desktop_exists && !pending) return 0;
-    if (!pending && vfs_write_file("/DATA/DESKINIT", "1", 1U, 0) != 0) return -1;
+    install_desktop = !desktop_exists || pending;
+    if (!install_desktop && terminal_installed) return 0;
+    if (install_desktop && !pending && vfs_write_file("/DATA/DESKINIT", "1", 1U, 0) != 0) return -1;
     if (!desktop_exists && vfs_mkdir("/DESKTOP") != 0) return -1;
     end = info + *(const uint32_t*)info;
     tag = (const BootModule*)(info + 8U);
     while ((const uint8_t*)tag + 8U <= end && tag->type != 0U) {
         if (tag->size < 8U || (const uint8_t*)tag + tag->size > end) return -1;
-        if (tag->type == 3U && tag->size >= sizeof(*tag) + 8U
+        if (install_desktop && tag->type == 3U && tag->size >= sizeof(*tag) + 8U
             && strncmp(tag->name, "desktop:", 8U) == 0) {
-            if (install_module(tag) != 0) {
+            if (install_module(tag, "desktop:", "/DESKTOP", PRISM_APP_FLAG_GUI) != 0) {
                 ERROR_LOG("failed to install desktop app module");
                 return -1;
             }
             modules++;
+        } else if (!terminal_installed && tag->type == 3U && tag->size >= sizeof(*tag) + 8U
+            && strncmp(tag->name, "appinit:", 8U) == 0) {
+            if (tag->size >= sizeof(*tag) + 8U + sizeof("TERMINAL.APP")
+                && strncmp(tag->name + 8U, "TERMINAL.APP", sizeof("TERMINAL.APP")) == 0) {
+                if (install_module(tag, "appinit:", "/DESKTOP", PRISM_APP_FLAG_GUI) != 0) return -1;
+                terminal_modules |= 1;
+            } else if (tag->size >= sizeof(*tag) + 8U + sizeof("SHELL.APP")
+                && strncmp(tag->name + 8U, "SHELL.APP", sizeof("SHELL.APP")) == 0) {
+                if (install_module(tag, "appinit:", "/APPS", PRISM_APP_FLAG_TERMINAL) != 0) return -1;
+                terminal_modules |= 2;
+            }
         }
         tag = (const BootModule*)((const uint8_t*)tag + ((tag->size + 7U) & ~7U));
     }
-    if (modules == 0 || vfs_rm("/DATA/DESKINIT") != 0) return -1;
+    if (!terminal_installed && (terminal_modules != 3
+        || vfs_write_file("/DATA/TERM1", "1", 1U, 0) != 0)) return -1;
+    if (install_desktop && (modules == 0 || vfs_rm("/DATA/DESKINIT") != 0)) return -1;
     return 0;
 }

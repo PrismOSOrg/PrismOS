@@ -4,6 +4,22 @@
 #include <stdint.h>
 
 typedef struct {
+    int mounted;
+    uint16_t bytes_per_sector;
+    uint8_t sectors_per_cluster;
+    uint16_t reserved_sectors;
+    uint8_t fat_count;
+    uint32_t total_sectors;
+    uint32_t sectors_per_fat;
+    uint32_t root_cluster;
+    uint32_t fat_start_sector;
+    uint32_t data_start_sector;
+} fat32_context_t;
+
+void fat32_context_capture(fat32_context_t* context);
+void fat32_context_restore(const fat32_context_t* context);
+
+typedef struct {
     char name[13];
     uint8_t is_directory;
     uint32_t size;

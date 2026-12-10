@@ -5,11 +5,19 @@
 
 #include "interrupts/irq.h"
 #include "memory/paging.h"
+#include "platform/process.h"
+#include "platform/pty_protocol.h"
+#include "platform/terminal_session_protocol.h"
+#include "platform/filesystem_protocol.h"
 
 typedef enum {
     USER_SYSCALL_EXIT = 1,
     USER_SYSCALL_PROCESS_YIELD = 2,
     USER_SYSCALL_PROCESS_SERVICE = 3,
+    USER_SYSCALL_PTY = PTY_SYSCALL_NUMBER,
+    USER_SYSCALL_TERMINAL_SESSION = TERMINAL_SESSION_SYSCALL_NUMBER,
+    USER_SYSCALL_PROCESS_HEAP = PROCESS_HEAP_SYSCALL_NUMBER,
+    USER_SYSCALL_FILESYSTEM = FILESYSTEM_SYSCALL_NUMBER,
     USER_SYSCALL_DRIVER_SERIAL_WRITE = 0x100,
     USER_SYSCALL_DRIVER_SERIAL_READ,
     USER_SYSCALL_DRIVER_PORT_READ8,

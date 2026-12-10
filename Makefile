@@ -21,13 +21,13 @@ QEMU_FLAGS=-boot order=d -cdrom $(BUILD)/os.iso \
 	-drive file=$(QEMU_DISK_IMAGE),format=$(QEMU_DISK_FORMAT),if=ide,index=0,media=disk \
 	-monitor none $(QEMU_DISPLAY_FLAGS)
 
-.PHONY: all run run-serial run-serial-log run-vhdx run-secondary run-net run-net-serial run-ac97 run-piano check-disk-unmounted mount-disk unmount-disk mount-vhdx unmount-vhdx prismcc new-builtin test-ttf test-mouse test-console-buffer test-gui-icon clean mac-build-image mac-build mac-run-build
+.PHONY: all run run-serial run-serial-log run-vhdx run-secondary run-net run-net-serial run-ac97 run-piano check-disk-unmounted mount-disk unmount-disk mount-vhdx unmount-vhdx prismcc new-builtin test-ttf test-mouse test-console-buffer test-gui-icon test-gui-cells test-pty test-terminal-session test-terminal-emulator test-filesystem-service clean mac-build-image mac-build mac-run-build
 .DELETE_ON_ERROR:
 
 ifeq ($(HOST_OS),Darwin)
 MAC_BUILD_IMAGE ?= prismos-build:latest
 MAC_DOCKER_RUN = docker run --platform linux/amd64 --rm -v "$(CURDIR):/workspace" -w /workspace $(MAC_BUILD_IMAGE)
-QEMU_DISPLAY_FLAGS ?= -display cocoa,full-screen=on,zoom-to-fit=on
+QEMU_DISPLAY_FLAGS ?= -display cocoa,full-screen=on,zoom-to-fit=on,zoom-interpolation=on
 
 all: mac-build
 
@@ -93,6 +93,11 @@ $(BUILD)/irq.o \
 $(BUILD)/interrupts.o \
 $(BUILD)/user_mode.o \
 $(BUILD)/process.o \
+$(BUILD)/pty.o \
+$(BUILD)/pty_service.o \
+$(BUILD)/terminal_session.o \
+$(BUILD)/terminal_session_service.o \
+$(BUILD)/filesystem_service.o \
 $(BUILD)/user_mode_entry.o \
 $(BUILD)/ringbuf.o
 
@@ -121,7 +126,8 @@ FS_OBJS = \
 $(BUILD)/blockdev.o \
 $(BUILD)/partition_manager.o \
 $(BUILD)/fat32.o \
-$(BUILD)/vfs.o
+$(BUILD)/vfs.o \
+$(BUILD)/volume_context.o
 
 BUILTIN_APP_OBJS = \
 $(patsubst src/apps/builtins/%.cpp,$(BUILD)/%.o,$(wildcard src/apps/builtins/*_app.cpp))
@@ -132,6 +138,7 @@ $(BUILD)/desktop_install.o \
 $(BUILD)/app_runtime.o \
 $(BUILD)/bytecode_vm.o \
 $(BUILD)/gui_desktop.o \
+$(BUILD)/gui_cells.o \
 $(BUILD)/gui_icon.o \
 $(BUILD)/user_driver_vm.o \
 $(BUILD)/prismcc_runtime.o \
@@ -224,6 +231,16 @@ $(BUILD)/font_roboto.o: assets/fonts/Roboto-Regular.ttf | $(BUILD)
 	objcopy -I binary -O elf32-i386 -B i386 $< $@
 
 $(BUILD)/user_driver_vm.o $(BUILD)/user_mode.o $(BUILD)/process.o: src/platform/user_mode.h
+$(BUILD)/user_driver_vm.o $(BUILD)/user_mode.o $(BUILD)/process.o $(BUILD)/paging.o: src/memory/paging.h
+$(BUILD)/process.o $(BUILD)/user_mode.o $(BUILD)/pty.o $(BUILD)/pty_service.o $(BUILD)/terminal_session.o: src/platform/process.h
+$(BUILD)/process.o $(BUILD)/user_mode.o $(BUILD)/pty.o $(BUILD)/pty_service.o $(BUILD)/terminal_session.o: src/platform/pty.h src/platform/pty_protocol.h
+$(BUILD)/process.o $(BUILD)/user_mode.o $(BUILD)/terminal_session.o $(BUILD)/terminal_session_service.o: src/platform/terminal_session.h src/platform/terminal_session_protocol.h
+$(BUILD)/user_mode.o $(BUILD)/filesystem_service.o: src/platform/filesystem_protocol.h src/platform/filesystem_service.h
+$(BUILD)/blockdev.o $(BUILD)/partition_manager.o $(BUILD)/fat32.o $(BUILD)/vfs.o $(BUILD)/volume_context.o \
+$(BUILD)/process.o $(BUILD)/filesystem_service.o: src/filesystem/volume_context.h src/filesystem/blockdev.h \
+	src/filesystem/fat32/fat32.h src/filesystem/partition_manager.h
+$(BUILD)/gui_desktop.o $(BUILD)/gui_cells.o: src/apps/gui_protocol.h src/apps/gui_cells.h
+$(BUILD)/app_manager.o $(BUILD)/terminal_session_service.o: src/apps/app_format.h
 
 $(BUILD)/gui_sdk.o: src/apps/gui_user/sdk.c src/apps/gui_user/sdk.h src/apps/gui_protocol.h | $(BUILD)
 	gcc $(CPPFLAGS) $(CFLAGS) -fno-asynchronous-unwind-tables -c $< -o $@
@@ -231,8 +248,27 @@ $(BUILD)/gui_sdk.o: src/apps/gui_user/sdk.c src/apps/gui_user/sdk.h src/apps/gui
 $(BUILD)/gui_%.o: src/apps/gui_user/%.c src/apps/gui_user/sdk.h src/apps/gui_protocol.h | $(BUILD)
 	gcc $(CPPFLAGS) $(CFLAGS) -fno-asynchronous-unwind-tables -c $< -o $@
 
+$(BUILD)/gui_terminal.o: src/apps/terminal_emulator.h src/platform/process_client.h src/platform/process.h \
+	src/platform/pty_client.h src/platform/pty_protocol.h src/platform/terminal_session_client.h \
+	src/platform/terminal_session_protocol.h src/input/keyboard.h
+
 $(BUILD)/gui_%.elf: $(BUILD)/gui_%.o $(BUILD)/gui_sdk.o boot/gui_app.ld
 	gcc -m32 -nostdlib -no-pie -Wl,--build-id=none -T boot/gui_app.ld $< $(BUILD)/gui_sdk.o -o $@
+
+$(BUILD)/gui_terminal_emulator.o: src/apps/terminal_emulator.c src/apps/terminal_emulator.h | $(BUILD)
+	gcc $(CPPFLAGS) $(CFLAGS) -fno-asynchronous-unwind-tables -c $< -o $@
+
+$(BUILD)/terminal_shell.o: src/shell/terminal_shell.c src/platform/filesystem_client.h src/platform/filesystem_protocol.h src/platform/pty_client.h src/platform/pty_protocol.h src/platform/terminal_session_client.h src/platform/terminal_session_protocol.h src/apps/gui_user/sdk.h | $(BUILD)
+	gcc $(CPPFLAGS) $(CFLAGS) -fno-asynchronous-unwind-tables -c $< -o $@
+
+$(BUILD)/terminal_shell.elf: $(BUILD)/terminal_shell.o $(BUILD)/gui_sdk.o boot/gui_app.ld
+	gcc -m32 -nostdlib -no-pie -Wl,--build-id=none -T boot/gui_app.ld $(BUILD)/terminal_shell.o $(BUILD)/gui_sdk.o -o $@
+
+$(BUILD)/terminal_shell.bin: $(BUILD)/terminal_shell.elf
+	objcopy -O binary $< $@
+
+$(BUILD)/gui_terminal.elf: $(BUILD)/gui_terminal.o $(BUILD)/gui_sdk.o $(BUILD)/gui_terminal_emulator.o boot/gui_app.ld
+	gcc -m32 -nostdlib -no-pie -Wl,--build-id=none -T boot/gui_app.ld $(BUILD)/gui_terminal.o $(BUILD)/gui_sdk.o $(BUILD)/gui_terminal_emulator.o -o $@
 
 $(BUILD)/gui_%.bin: $(BUILD)/gui_%.elf
 	objcopy -O binary $< $@
@@ -245,6 +281,12 @@ $(BUILD)/APPS/FILEMNGR.APP: $(BUILD)/gui_file_manager.bin assets/images/filemngr
 
 $(BUILD)/APPS/SETTINGS.APP: $(BUILD)/gui_settings.bin assets/images/settings.icon | $(BUILD)/APPS
 	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=bytes.fromhex(open(sys.argv[3]).read()); assert len(icon)==44; open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "assets/images/settings.icon"
+
+$(BUILD)/APPS/TERMINAL.APP: $(BUILD)/gui_terminal.bin assets/images/terminal.icon | $(BUILD)/APPS
+	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=bytes.fromhex(open(sys.argv[3]).read()); assert len(icon)==44; open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "assets/images/terminal.icon"
+
+$(BUILD)/APPS/SHELL.APP: $(BUILD)/terminal_shell.bin | $(BUILD)/APPS
+	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,4,0,len(data),0)+data)" "$<" "$@"
 
 $(BUILD)/ttf_font_test: tests/ttf_font_test.c src/display/ttf_font.c src/display/ttf_font.h | $(BUILD)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/ttf_font_test.c src/display/ttf_font.c -o $@
@@ -271,6 +313,36 @@ $(BUILD)/gui_icon_test: tests/gui_icon_test.c src/apps/gui_icon.c src/apps/gui_i
 test-gui-icon: $(BUILD)/gui_icon_test
 	$(BUILD)/gui_icon_test
 
+$(BUILD)/gui_cells_test: tests/gui_cells_test.c src/apps/gui_cells.c src/apps/gui_cells.h src/apps/gui_protocol.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/gui_cells_test.c src/apps/gui_cells.c -o $@
+
+test-gui-cells: $(BUILD)/gui_cells_test
+	$(BUILD)/gui_cells_test
+
+$(BUILD)/filesystem_service_test: tests/filesystem_service_test.c src/platform/filesystem_service.c src/platform/filesystem_service.h src/platform/filesystem_protocol.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/filesystem_service_test.c src/platform/filesystem_service.c -o $@
+
+test-filesystem-service: $(BUILD)/filesystem_service_test
+	$(BUILD)/filesystem_service_test
+
+$(BUILD)/pty_test: tests/pty_test.c src/platform/pty.c src/platform/pty_service.c src/platform/pty.h src/platform/pty_protocol.h src/platform/process.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/pty_test.c src/platform/pty.c src/platform/pty_service.c -o $@
+
+test-pty: $(BUILD)/pty_test
+	$(BUILD)/pty_test
+
+$(BUILD)/terminal_session_test: tests/terminal_session_test.c src/platform/terminal_session.c src/platform/terminal_session_service.c src/platform/terminal_session.h src/platform/terminal_session_protocol.h src/platform/pty.c src/platform/pty.h src/platform/process.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/terminal_session_test.c src/platform/terminal_session.c src/platform/terminal_session_service.c src/platform/pty.c -o $@
+
+test-terminal-session: $(BUILD)/terminal_session_test
+	$(BUILD)/terminal_session_test
+
+$(BUILD)/terminal_emulator_test: tests/terminal_emulator_test.c src/apps/terminal_emulator.c src/apps/terminal_emulator.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/terminal_emulator_test.c src/apps/terminal_emulator.c -o $@
+
+test-terminal-emulator: $(BUILD)/terminal_emulator_test
+	$(BUILD)/terminal_emulator_test
+
 # -------------------------
 # Link kernel
 # -------------------------
@@ -290,7 +362,8 @@ kernel.elf: $(KERNEL_OBJS) boot/linker.ld
 # -------------------------
 # ISO
 # -------------------------
-GUI_APP_OUTPUTS = $(BUILD)/APPS/TASKMNGR.APP $(BUILD)/APPS/FILEMNGR.APP $(BUILD)/APPS/SETTINGS.APP
+GUI_APP_OUTPUTS = $(BUILD)/APPS/TASKMNGR.APP $(BUILD)/APPS/FILEMNGR.APP $(BUILD)/APPS/SETTINGS.APP \
+	$(BUILD)/APPS/TERMINAL.APP $(BUILD)/APPS/SHELL.APP
 
 os.iso: kernel.elf boot/grub.cfg $(GUI_APP_OUTPUTS)
 	mkdir -p $(ISO_DIR)/boot/grub $(ISO_DIR)/boot/apps

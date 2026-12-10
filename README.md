@@ -53,8 +53,9 @@ avoids macOS's Mach-O compiler and assembler, which cannot directly produce the
 ELF kernel. The container uses amd64 emulation, including on Apple silicon, so
 the build may be slower there. To select a specific host QEMU executable, run
 `make run QEMU=/path/to/qemu-system-x86_64` (or use `qemu-system-i386`).
-QEMU starts fullscreen on macOS and scales the guest display to fit the screen.
-Override this with `make run QEMU_DISPLAY_FLAGS=` to use a window instead.
+QEMU starts fullscreen on macOS and scales the guest display to fit the screen
+with interpolation enabled (QEMU 9.0 or newer). Override this with
+`make run QEMU_DISPLAY_FLAGS=` to use a window instead.
 The first build needs Docker network access to Docker Hub and Debian's package
 repositories. If Docker reports a DNS or proxy error, configure Docker Desktop's
 network settings and verify Docker Hub access with
@@ -230,18 +231,21 @@ from the boot media's `boot/apps` directory or `build/APPS` to restore it.
 Task Manager opens an app by its lowercase filename stem, searching `/DESKTOP`
 then `/APPS`, and lists desktop applications rather than kernel activities or
 resident drivers.
-Up to four user address-space slots are shared with isolated drivers; closing
-the desktop terminates its applications. Floating-point instructions are not
-available to these processes.
+Up to twelve user processes and four desktop windows are supported. Sixteen
+user address-space slots are shared with isolated drivers; closing the desktop
+terminates its applications. Floating-point instructions are not available to
+these processes. The desktop starts with the blue background; Settings can
+change it for the current desktop session.
 
 To add an application, follow `src/apps/gui_user/task_manager.c`: implement
 `_start`, build a scene using the components and services in
 `src/apps/gui_user/sdk.h` and `src/apps/gui_protocol.h`, poll events, and yield
 when idle. The client area is 524 by 360 pixels; scenes contain at most 24
 components with printable ASCII text. Use nonzero IDs for interactive
-components. Each app has a 16 KiB stack and a private writable page at
-`PROCESS_DATA_ADDRESS`; its linked image is read-only, so writable global
-variables are rejected at link time. Wrap the linked binary in the Prism app
+components. Each app has a 16 KiB stack, a private writable page at
+`PROCESS_DATA_ADDRESS`, and can grow a private heap with
+`src/platform/process_client.h` up to 256 pages. Its linked image is read-only,
+so writable global variables are rejected at link time. Wrap the linked binary in the Prism app
 header with `PRISM_APP_FLAG_GUI` and place it in `/DESKTOP` to show and launch
 it without registration. To supply an icon, set the header's `reserved` field
 to the file offset immediately after the executable image, and append 44 bytes:
@@ -251,11 +255,68 @@ scales this 16x16 icon; older packages without icon metadata use a generic
 file icon. See `assets/images/*.icon` and the Makefile packaging rules.
 The older shell applications still use their existing built-in mechanism.
 
-The basic TrueType renderer supports ASCII, format-4 character maps, and
-simple and XY-positioned composite outlines; point-matched composites and
-font hinting are not supported.
-Run `make test-ttf test-mouse test-console-buffer test-gui-icon` to exercise the
-TrueType renderer, mouse event queue, desktop back buffer, and app icon parser.
+The basic TrueType renderer accepts UTF-8 and Unicode codepoints in format-4
+BMP character maps, and supports simple and XY-positioned composite outlines;
+unsupported glyphs, supplementary characters, point-matched composites, and
+font hinting are not supported. Desktop text uses 4x4 coverage antialiasing
+blended over the underlying pixels, and window and control corners are
+antialiased. The console's bitmap font, mouse cursor, and app icons remain
+pixelated.
+GUI apps can present a `GUI_COMPONENT_CELLS` surface and update its private
+128-by-48 grid through `GUI_SERVICE_CELLS`. Each validated update applies one
+nonempty horizontal span atomically; cells contain Unicode codepoints, RGB
+colors, and bold, underline, or inverse attributes. Cells are 8 by 16 pixels;
+glyphs missing from the bundled font are displayed as `?`. This is a fixed-size
+rendering interface, not a terminal emulator. Apps can opt into window resizing
+and receive resize events through the GUI protocol.
+Run `make test-ttf test-mouse test-console-buffer test-gui-icon test-gui-cells`
+to exercise these rendering and input components.
+
+The kernel has an initial PTY transport in `src/platform/pty.h`. It provides
+process-owned master/slave endpoints, bounded nonblocking byte queues, resize
+generations, hangup notification, and endpoint cleanup on process exit. User
+processes can access already-created endpoints using `src/platform/pty_client.h`
+and `src/platform/pty_protocol.h`: transfers are nonblocking, limited to 256
+bytes per call, and callers must retry partial writes. Failed user-buffer
+validation does not consume output. `make test-pty` tests the transport. Session
+creation is available to user processes through
+`src/platform/terminal_session_client.h`: open an absolute `.APP` path with
+the `PRISM_APP_FLAG_TERMINAL` flag, then use the returned PTY ID; the child
+obtains that ID through `TERMINAL_SESSION_SELF`. Closing a session or its
+owner terminates its child. At most eight sessions can be active, subject to
+available process and address-space slots. `make test-terminal-session` tests
+session ownership and cleanup.
+
+The desktop installs `TERMINAL.APP` in `/DESKTOP` and its shell executable in
+`/APPS/SHELL.APP` once, without overwriting existing files. Open Terminal to
+start a separate shell process; select a tab to switch sessions, use its **x**
+to close it, **+** to add one, and **[]** to open another window. Use **^** and
+**v** for scrollback. Each tab has its own input, history, working directory,
+output, and scrollback. Drag the bottom-right corner
+to resize the window; dimensions are propagated to every tab's PTY. Up to four
+tabs fit in a window, subject to the global eight-session limit. Closing a tab
+or window terminates its own shell processes. Existing disks keep their installed
+app: to use a newer Terminal build, replace `/DESKTOP/TERMINAL.APP` with
+`build/APPS/TERMINAL.APP` while the disk is not in use.
+
+The terminal shell currently supports `about`, `append`, `cat`, `cd`, `clear`,
+`delete`, `drive`, `echo`, `exit`, `help`, `ls`, `mkdir`, `partitions` (list and
+mount), `pwd`, `rm`, `rmdir`, `touch`, and `write`. Other console-shell commands
+and full-screen programs have not been ported. `drive <index>` and `partitions
+mount <slot>` select a volume independently for each shell and reset its working
+directory. The filesystem syscall (`src/platform/filesystem_protocol.h`) switches
+the process's saved volume context around each serialized kernel operation and
+restores the desktop's context afterward; filesystem calls are synchronous and
+context switching is not IRQ-safe. Terminal dimensions are bounded to 128
+columns and 48 rows. `make test-filesystem-service` tests syscall validation,
+directory paging, and context switching.
+
+`src/apps/terminal_emulator.h` exposes a caller-owned screen and scrollback
+model with streaming UTF-8 decoding and a subset of ANSI cursor, character
+editing, erase, color, bold, underline, and reverse-video controls. The Terminal
+app uses it for each tab; wide and
+combining-character layout and the full VT100/xterm control set are not
+implemented. Run `make test-terminal-emulator` for its focused tests.
 
 
 # Developing and Contributing to PrismOS

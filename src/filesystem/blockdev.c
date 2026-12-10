@@ -52,6 +52,16 @@ static uint32_t volume_start_sector;
 static uint32_t volume_sector_count;
 static int disk_ready;
 
+void blockdev_context_capture(blockdev_context_t* context) {
+    *context = (blockdev_context_t){active_drive, volume_start_sector, volume_sector_count};
+}
+
+void blockdev_context_restore(const blockdev_context_t* context) {
+    active_drive = context->drive;
+    volume_start_sector = context->start_sector;
+    volume_sector_count = context->sector_count;
+}
+
 static uint8_t ata_status(const AtaDisk* disk) {
     return inb((uint16_t)(disk->io_base + ATA_REG_STATUS));
 }

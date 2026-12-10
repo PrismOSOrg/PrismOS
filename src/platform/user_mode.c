@@ -1,5 +1,8 @@
 #include "platform/user_mode.h"
+#include "platform/pty.h"
+#include "platform/terminal_session.h"
 #include "platform/process.h"
+#include "platform/filesystem_service.h"
 
 #include <stddef.h>
 
@@ -201,6 +204,26 @@ void syscall_dispatcher(registers_t* regs)
 
     if (context->process_enabled != 0U && regs->eax == USER_SYSCALL_PROCESS_SERVICE) {
         regs->eax = (uint32_t)process_dispatch_service(context->process_id, regs->ebx, regs->ecx, regs->edx);
+        return;
+    }
+
+    if (context->process_enabled != 0U && regs->eax == USER_SYSCALL_PTY) {
+        regs->eax = (uint32_t)pty_dispatch(context->process_id, regs->ebx, regs->ecx);
+        return;
+    }
+
+    if (context->process_enabled != 0U && regs->eax == USER_SYSCALL_TERMINAL_SESSION) {
+        regs->eax = (uint32_t)terminal_session_dispatch(context->process_id, regs->ebx, regs->ecx);
+        return;
+    }
+
+    if (context->process_enabled != 0U && regs->eax == USER_SYSCALL_PROCESS_HEAP) {
+        regs->eax = (uint32_t)process_heap_expand(context->process_id, regs->ebx);
+        return;
+    }
+
+    if (context->process_enabled != 0U && regs->eax == USER_SYSCALL_FILESYSTEM) {
+        regs->eax = (uint32_t)filesystem_dispatch(context->process_id, regs->ebx, regs->ecx);
         return;
     }
 

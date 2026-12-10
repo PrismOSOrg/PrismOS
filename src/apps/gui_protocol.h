@@ -9,6 +9,11 @@
 #define GUI_APP_NAME_MAX 32U
 #define GUI_PATH_MAX 128U
 #define GUI_FILES_PER_PAGE 10U
+#define GUI_CELL_COLUMNS 128U
+#define GUI_CELL_ROWS 48U
+#define GUI_CELL_BOLD 0x01U
+#define GUI_CELL_UNDERLINE 0x02U
+#define GUI_CELL_INVERSE 0x04U
 
 enum {
     GUI_SERVICE_POLL = 1,
@@ -25,16 +30,37 @@ enum {
     GUI_SERVICE_DISPLAY_INFO,
     GUI_SERVICE_DISPLAY_SET,
     GUI_SERVICE_THEME_SET,
-    GUI_SERVICE_TASK_OPEN_PATH
+    GUI_SERVICE_TASK_OPEN_PATH,
+    GUI_SERVICE_CELLS,
+    GUI_SERVICE_CLOCK,
+    GUI_SERVICE_WINDOW_INFO,
+    GUI_SERVICE_WINDOW_RESIZABLE
 };
 
-enum { GUI_EVENT_NONE = 0, GUI_EVENT_CLICK, GUI_EVENT_KEY, GUI_EVENT_REFRESH, GUI_EVENT_TASKS_CHANGED };
-enum { GUI_COMPONENT_LABEL = 1, GUI_COMPONENT_BUTTON, GUI_COMPONENT_INPUT, GUI_COMPONENT_ROW };
+enum { GUI_EVENT_NONE = 0, GUI_EVENT_CLICK, GUI_EVENT_KEY, GUI_EVENT_REFRESH, GUI_EVENT_TASKS_CHANGED,
+    GUI_EVENT_RESIZE };
+enum { GUI_COMPONENT_LABEL = 1, GUI_COMPONENT_BUTTON, GUI_COMPONENT_INPUT, GUI_COMPONENT_ROW,
+    GUI_COMPONENT_CELLS, GUI_COMPONENT_TAB, GUI_COMPONENT_TAB_ACTIVE, GUI_COMPONENT_TOOL };
+
+typedef struct {
+    uint32_t codepoint, foreground, background;
+    uint8_t attributes;
+} GuiCell;
+
+typedef struct {
+    uint32_t row, column, count;
+    GuiCell cells[GUI_CELL_COLUMNS];
+} GuiCellUpdate;
+
+typedef struct {
+    GuiCell cells[GUI_CELL_ROWS][GUI_CELL_COLUMNS];
+} GuiCellGrid;
 
 typedef struct {
     uint32_t type, id;
     int32_t key_type;
     char character;
+    uint8_t modifiers;
 } GuiEvent;
 
 typedef struct {
@@ -57,6 +83,10 @@ typedef struct {
 typedef struct {
     uint32_t width, height, switchable, theme;
 } GuiDisplayInfo;
+
+typedef struct {
+    uint32_t width, height;
+} GuiWindowInfo;
 
 typedef struct {
     char name[13];

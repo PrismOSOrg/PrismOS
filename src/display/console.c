@@ -619,6 +619,40 @@ void console_draw_rgb_pixel(uint32_t x, uint32_t y, uint32_t rgb) {
     framebuffer_write_pixel(x, y, framebuffer_make_rgb_pixel(rgb));
 }
 
+static uint32_t framebuffer_read_component(uint32_t pixel, uint8_t position, uint8_t size) {
+    uint32_t maximum, value;
+    if (size == 0U || position >= 32U) return 0U;
+    if (size > 8U) size = 8U;
+    if (size > 32U - position) size = (uint8_t)(32U - position);
+    maximum = (1U << size) - 1U;
+    value = (pixel >> position) & maximum;
+    return (value * 255U + maximum / 2U) / maximum;
+}
+
+void console_blend_rgb_pixel(uint32_t x, uint32_t y, uint32_t rgb, uint8_t alpha) {
+    uint8_t* source;
+    uint32_t pixel = 0U, background, blended = 0U;
+    if (alpha == 0U || !console.ready || x >= console.framebuffer.width || y >= console.framebuffer.height
+        || console.framebuffer.bytes_per_pixel > 4U
+        || (rgb_clip_enabled && (x < rgb_clip_x || x >= rgb_clip_right
+            || y < rgb_clip_y || y >= rgb_clip_bottom))) return;
+    if (alpha == 255U) {
+        framebuffer_write_pixel(x, y, framebuffer_make_rgb_pixel(rgb));
+        return;
+    }
+    source = framebuffer_base() + y * console.framebuffer.pitch + x * console.framebuffer.bytes_per_pixel;
+    for (uint32_t i = 0U; i < console.framebuffer.bytes_per_pixel; i++) pixel |= (uint32_t)source[i] << (8U * i);
+    background = (framebuffer_read_component(pixel, console.framebuffer.red_position, console.framebuffer.red_mask_size) << 16)
+        | (framebuffer_read_component(pixel, console.framebuffer.green_position, console.framebuffer.green_mask_size) << 8)
+        | framebuffer_read_component(pixel, console.framebuffer.blue_position, console.framebuffer.blue_mask_size);
+    for (uint32_t shift = 0U; shift < 24U; shift += 8U) {
+        uint32_t foreground = (rgb >> shift) & 255U;
+        uint32_t back = (background >> shift) & 255U;
+        blended |= ((foreground * alpha + back * (255U - alpha) + 127U) / 255U) << shift;
+    }
+    framebuffer_write_pixel(x, y, framebuffer_make_rgb_pixel(blended));
+}
+
 static uint32_t framebuffer_component_mask(uint8_t position, uint8_t size) {
     if (position >= 32U || size == 0U) return 0U;
     if (size >= 32U - position) return 0xFFFFFFFFU << position;
@@ -666,6 +700,43 @@ void console_fill_rgb_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t heig
         height = bottom - y;
     }
     framebuffer_fill_rect(x, y, width, height, framebuffer_make_rgb_pixel(rgb));
+}
+
+void console_fill_rgb_round_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+    uint32_t radius, uint32_t rgb) {
+        radius = 0;
+    if (!console.ready || x >= console.framebuffer.width || y >= console.framebuffer.height
+        || width == 0U || height == 0U) return;
+    if (width > 0xFFFFFFFFU - x) width = 0xFFFFFFFFU - x;
+    if (height > 0xFFFFFFFFU - y) height = 0xFFFFFFFFU - y;
+    if (radius > 32U) radius = 32U;
+    if (radius > width / 2U) radius = width / 2U;
+    if (radius > height / 2U) radius = height / 2U;
+    if (radius == 0U) {
+        console_fill_rgb_rect(x, y, width, height, rgb);
+        return;
+    }
+    console_fill_rgb_rect(x + radius, y, width - 2U * radius, height, rgb);
+    console_fill_rgb_rect(x, y + radius, radius, height - 2U * radius, rgb);
+    console_fill_rgb_rect(x + width - radius, y + radius, radius, height - 2U * radius, rgb);
+    for (uint32_t row = 0U; row < radius; row++) {
+        for (uint32_t col = 0U; col < radius; col++) {
+            uint32_t coverage = 0U;
+            int32_t center = (int32_t)radius * 8;
+            for (int32_t sy = 1; sy <= 7; sy += 2) {
+                for (int32_t sx = 1; sx <= 7; sx += 2) {
+                    int32_t dx = center - ((int32_t)col * 8 + sx);
+                    int32_t dy = center - ((int32_t)row * 8 + sy);
+                    if (dx * dx + dy * dy <= center * center) coverage++;
+                }
+            }
+            uint8_t alpha = (uint8_t)((coverage * 255U + 8U) / 16U);
+            console_blend_rgb_pixel(x + col, y + row, rgb, alpha);
+            console_blend_rgb_pixel(x + width - 1U - col, y + row, rgb, alpha);
+            console_blend_rgb_pixel(x + col, y + height - 1U - row, rgb, alpha);
+            console_blend_rgb_pixel(x + width - 1U - col, y + height - 1U - row, rgb, alpha);
+        }
+    }
 }
 
 void console_set_rgb_clip(uint32_t x, uint32_t y, uint32_t width, uint32_t height) {

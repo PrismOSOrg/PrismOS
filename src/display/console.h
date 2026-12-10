@@ -53,8 +53,12 @@ void console_set_cursor_visible(int visible);
 void console_set_cursor(int x, int y);
 void console_draw_pixel(int x, int y, VGA_Color color);
 void console_draw_rgb_pixel(uint32_t x, uint32_t y, uint32_t rgb);
+void console_blend_rgb_pixel(uint32_t x, uint32_t y, uint32_t rgb, uint8_t alpha);
 void console_invert_pixel(uint32_t x, uint32_t y);
 void console_fill_rgb_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t rgb);
+/* Rounded corners use a radius of at most 32 pixels. */
+void console_fill_rgb_round_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+    uint32_t radius, uint32_t rgb);
 void console_set_rgb_clip(uint32_t x, uint32_t y, uint32_t width, uint32_t height);
 void console_reset_rgb_clip(void);
 /* Route drawing to an off-screen buffer until console_end_buffering(). */

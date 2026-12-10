@@ -28,6 +28,14 @@ typedef struct {
     uint32_t sector_count;
 } partition_info_t;
 
+typedef struct {
+    partition_info_t partitions[PARTITION_MANAGER_MAX_PARTITIONS];
+    uint32_t count;
+    int superfloppy;
+} partition_context_t;
+
+void partition_context_capture(partition_context_t* context);
+void partition_context_restore(const partition_context_t* context);
 /* Scans the primary MBR table and selects the first valid FAT32 volume.
  * Legacy FAT32 volumes formatted directly on the drive are also supported. */
 int partition_manager_init(void);

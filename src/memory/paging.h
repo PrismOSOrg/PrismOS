@@ -12,7 +12,7 @@
 #define PAGING_FLAG_CACHE_DISABLE 0x010U
 #define PAGING_FLAG_GLOBAL        0x100U
 
-#define PAGING_USER_SPACE_MAX 4U
+#define PAGING_USER_SPACE_MAX 16U
 #define PAGING_USER_BASE 0x40000000U
 #define PAGING_USER_SIZE 0x00400000U
 
@@ -35,6 +35,7 @@ int paging_user_space_create(paging_user_space_t* out_space);
 int paging_user_space_is_active(const paging_user_space_t* space);
 int paging_user_space_map(const paging_user_space_t* space,
     uint32_t virtual_address, uint32_t physical_address, uint32_t flags);
+int paging_user_space_unmap(const paging_user_space_t* space, uint32_t virtual_address);
 int paging_user_space_copy_from(const paging_user_space_t* space,
     void* destination, uint32_t user_source, uint32_t length);
 int paging_user_space_copy_to(const paging_user_space_t* space,

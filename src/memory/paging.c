@@ -229,6 +229,20 @@ int paging_user_space_map(const paging_user_space_t* space,
     return 0;
 }
 
+int paging_user_space_unmap(const paging_user_space_t* space, uint32_t virtual_address)
+{
+    uint32_t index;
+    if (!paging_user_space_valid(space) || (virtual_address & (PAGE_SIZE - 1U)) != 0U
+        || virtual_address < PAGING_USER_BASE
+        || virtual_address >= PAGING_USER_BASE + PAGING_USER_SIZE) return -1;
+    index = PAGE_TABLE_INDEX(virtual_address);
+    if ((user_page_tables[space->slot][index] & PAGING_FLAG_PRESENT) == 0U) return -1;
+    user_page_tables[space->slot][index] = 0U;
+    if (active_user_page_space == (int)space->slot && paging_enabled)
+        invlpg((void*)(uintptr_t)virtual_address);
+    return 0;
+}
+
 int paging_user_space_copy_from(const paging_user_space_t* space,
     void* destination, uint32_t user_source, uint32_t length)
 {

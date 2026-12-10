@@ -14,25 +14,15 @@
 #define FAT32_MIN_CLUSTER_COUNT 65525U
 
 typedef struct {
-    int mounted;
-    uint16_t bytes_per_sector;
-    uint8_t sectors_per_cluster;
-    uint16_t reserved_sectors;
-    uint8_t fat_count;
-    uint32_t total_sectors;
-    uint32_t sectors_per_fat;
-    uint32_t root_cluster;
-    uint32_t fat_start_sector;
-    uint32_t data_start_sector;
-} Fat32State;
-
-typedef struct {
     uint32_t sector;
     uint32_t offset;
     uint8_t entry[32];
 } DirEntryRef;
 
-static Fat32State fs = {0};
+static fat32_context_t fs = {0};
+
+void fat32_context_capture(fat32_context_t* context) { *context = fs; }
+void fat32_context_restore(const fat32_context_t* context) { fs = *context; }
 
 static int allocate_cluster(uint32_t* out_cluster);
 static int free_cluster_chain(uint32_t start_cluster);

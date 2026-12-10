@@ -10,6 +10,12 @@ typedef struct {
 	uint32_t sector_count;
 } blockdev_drive_info_t;
 
+typedef struct {
+    uint32_t drive, start_sector, sector_count;
+} blockdev_context_t;
+
+void blockdev_context_capture(blockdev_context_t* context);
+void blockdev_context_restore(const blockdev_context_t* context);
 /* The sector interface exposes the currently selected volume, not the whole drive. */
 int blockdev_init_disk(void);
 uint32_t blockdev_drive_count(void);
