@@ -52,7 +52,11 @@ RUN_BUILD_TARGETS = check-disk-unmounted mac-run-build
 else
 all: os.iso
 RUN_BUILD_TARGETS = check-disk-unmounted os.iso $(BUILD)/disk.vhdx
+ifeq ($(HOST_OS),Linux)
+QEMU_DISPLAY_FLAGS ?= -display sdl,full-screen=on,show-cursor=off
+else
 QEMU_DISPLAY_FLAGS ?=
+endif
 endif
 
 $(BUILD):

@@ -44,6 +44,11 @@ Notes:
 - `make run` launches QEMU with the generated VHDX disk, an e1000 user-mode network, and live COM1 output in the terminal; it does not save a log file.
 - `make run-serial-log` launches the same setup with COM1 output in `build/serial.log`.
 
+On Linux, `make run` uses QEMU's SDL display in fullscreen mode and hides the host
+cursor while the guest has captured the relative PS/2 mouse. Press `Ctrl+Alt+F`
+to leave fullscreen and release the mouse. Override the defaults with
+`QEMU_DISPLAY_FLAGS=...` when launching QEMU.
+
 ### macOS
 
 Install Docker Desktop and QEMU (for example, `brew install qemu`), and make sure
@@ -262,8 +267,10 @@ it without registration. To supply an icon, set the header's `reserved` field
 to the file offset immediately after the executable image and append a complete
 uncompressed 24-bit or 32-bit BMP. Icons may be up to 256 pixels wide and 8192
 pixels tall; the desktop samples them to 16 by 16 pixels. Legacy 44-byte `ICON`
-metadata remains supported, and packages without a valid icon use a generic file
-icon. See `assets/images/*.bmp` and the Makefile packaging rules.
+metadata remains supported (the `assets/images/*.icon` files are hexadecimal
+encoded metadata), and packages without a valid icon use a generic file icon.
+The bundled task manager, file manager, and settings apps embed their respective
+`assets/images/*.bmp` artwork. See the Makefile packaging rules.
 The older shell applications still use their existing built-in mechanism.
 
 Open a `.BMP` file from the desktop or File Manager to launch the bitmap viewer.

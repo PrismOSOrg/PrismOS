@@ -11,6 +11,12 @@
 #define LINES 96U
 #define INPUT_CAPACITY 512U
 #define SHELL_PATH "/APPS/SHELL.APP"
+#define TAB_WIDTH 76U
+#define TOOLBAR_TOP 2U
+#define TOOLBAR_HEIGHT 28U
+#define TERMINAL_TOP 34U
+#define STATUS_HEIGHT 18U
+#define TERMINAL_BOTTOM 4U
 
 #if TERMINAL_BOLD != GUI_CELL_BOLD || TERMINAL_UNDERLINE != GUI_CELL_UNDERLINE \
     || TERMINAL_INVERSE != GUI_CELL_INVERSE
@@ -100,29 +106,38 @@ static void scene(TerminalApp* app) {
     GuiScene value;
     char label[GUI_TEXT_MAX];
     uint16_t x = 4U;
+    uint16_t status_y = (uint16_t)(TERMINAL_TOP + app->rows * 16U + 2U);
     gui_clear(&value, sizeof(value));
     for (uint32_t i = 0U; i < TAB_MAX; i++) {
         if (app->tabs[i].id == 0U) continue;
         gui_copy(label, "Shell ", sizeof(label));
         label[6] = (char)('1' + i);
-        label[7] = app->tabs[i].ended ? '!' : '\0';
-        label[8] = '\0';
         gui_component(&value, i == app->active ? GUI_COMPONENT_TAB_ACTIVE : GUI_COMPONENT_TAB,
-            100U + i, x, 2, 96, 30, label);
-        gui_component(&value, GUI_COMPONENT_TOOL, 200U + i, (uint16_t)(x + 72U), 3, 24, 28, "x");
-        x += 96U;
+            100U + i, x, TOOLBAR_TOP, TAB_WIDTH, TOOLBAR_HEIGHT, label);
+        gui_component(&value, GUI_COMPONENT_BUTTON, 200U + i, (uint16_t)(x + 56U),
+            6U, 18U, 20U, "x");
+        x += TAB_WIDTH;
     }
-    gui_component(&value, GUI_COMPONENT_TOOL, 1U, x, 3, 28, 28, "+");
-    gui_component(&value, GUI_COMPONENT_TOOL, 3U, (uint16_t)(x + 28U), 3, 28, 28, "[]");
-    gui_component(&value, GUI_COMPONENT_TOOL, 4U, (uint16_t)(x + 56U), 3, 28, 28, "^");
-    gui_component(&value, GUI_COMPONENT_TOOL, 5U, (uint16_t)(x + 84U), 3, 28, 28, "v");
+    gui_component(&value, GUI_COMPONENT_BUTTON, 1U, x, TOOLBAR_TOP, 48U, TOOLBAR_HEIGHT, "Tab +");
+    x += 52U;
+    gui_component(&value, GUI_COMPONENT_BUTTON, 3U, x, TOOLBAR_TOP, 64U, TOOLBAR_HEIGHT, "Window");
+    x += 68U;
+    gui_component(&value, GUI_COMPONENT_BUTTON, 4U, x, TOOLBAR_TOP, 36U, TOOLBAR_HEIGHT, "Up");
+    x += 40U;
+    gui_component(&value, GUI_COMPONENT_BUTTON, 5U, x, TOOLBAR_TOP, 44U, TOOLBAR_HEIGHT, "Down");
     if (app->active < TAB_MAX)
-        gui_component(&value, GUI_COMPONENT_CELLS, 0U, 4, 36,
+        gui_component(&value, GUI_COMPONENT_CELLS, 0U, 4U, TERMINAL_TOP,
             (uint16_t)(app->columns * 8U), (uint16_t)(app->rows * 16U), "");
-    else gui_component(&value, GUI_COMPONENT_LABEL, 0U, 8, 40, 500, 24, app->message);
-    if (app->active < TAB_MAX && app->message[0] != '\0')
-        gui_component(&value, GUI_COMPONENT_LABEL, 0U, 8,
-            (uint16_t)(36U + (app->rows - 1U) * 16U), 500, 16, app->message);
+    else gui_component(&value, GUI_COMPONENT_LABEL, 0U, 8U, 44U, 500U, 24U,
+        "Choose Tab + to open a terminal session.");
+    if (app->message[0] != '\0')
+        gui_component(&value, GUI_COMPONENT_LABEL, 0U, 8U, status_y, 500U, 16U, app->message);
+    else if (app->active < TAB_MAX && app->tabs[app->active].ended)
+        gui_component(&value, GUI_COMPONENT_LABEL, 0U, 8U, status_y, 500U, 16U,
+            "Shell exited. Choose Tab + to start another session.");
+    else
+        gui_component(&value, GUI_COMPONENT_LABEL, 0U, 8U, status_y, 500U, 16U,
+            "Ctrl+C interrupts | Use Up/Down buttons to scroll output.");
     if (gui_call(GUI_SERVICE_PRESENT, &value, 0U) != 0)
         message(app, "Could not present terminal window.");
     else app->scene_dirty = 0U;
@@ -157,10 +172,11 @@ static void render(TerminalApp* app) {
 static int resize_terminal(TerminalApp* app) {
     GuiWindowInfo info;
     uint32_t columns, rows;
-    if (gui_call(GUI_SERVICE_WINDOW_INFO, &info, 0U) != 0 || info.width < 16U || info.height < 52U)
+    if (gui_call(GUI_SERVICE_WINDOW_INFO, &info, 0U) != 0 || info.width < 16U
+        || info.height < TERMINAL_TOP + STATUS_HEIGHT + TERMINAL_BOTTOM + 16U)
         return -1;
     columns = (info.width - 8U) / 8U;
-    rows = (info.height - 36U) / 16U;
+    rows = (info.height - TERMINAL_TOP - STATUS_HEIGHT - TERMINAL_BOTTOM) / 16U;
     if (columns > COLUMNS) columns = COLUMNS;
     if (rows > ROWS) rows = ROWS;
     if (columns == 0U || rows == 0U) return -1;

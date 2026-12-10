@@ -10,6 +10,7 @@
 #include "debug/log.h"
 #include "display/bochs_display.h"
 #include "display/console.h"
+#include "display/psf_font.h"
 #include "display/ttf_font.h"
 #include "filesystem/vfs.h"
 #include "input/keyboard.h"
@@ -553,6 +554,26 @@ static void draw_text(const char* text, uint32_t x, uint32_t y, uint32_t size,
     }
 }
 
+static void draw_terminal_glyph(uint32_t codepoint, uint32_t x, uint32_t y, uint32_t color,
+    uint8_t attributes) {
+    uint32_t font_height = psf_font_get_height();
+    const uint8_t* glyph = psf_font_get_glyph(codepoint < 128U ? codepoint : '?');
+    if (glyph == 0 || font_height == 0U) return;
+    for (uint32_t row = 0U; row < CELL_HEIGHT; row++) {
+        uint8_t bits = glyph[row * font_height / CELL_HEIGHT];
+        if (attributes & GUI_CELL_BOLD) bits |= (uint8_t)(bits << 1);
+        for (uint32_t column = 0U; column < CELL_WIDTH;) {
+            if ((bits & (1U << column)) == 0U) {
+                column++;
+                continue;
+            }
+            uint32_t start = column++;
+            while (column < CELL_WIDTH && (bits & (1U << column)) != 0U) column++;
+            console_fill_rgb_rect(x + start, y + row, column - start, 1U, color);
+        }
+    }
+}
+
 static void draw_icon(uint32_t index) {
     DesktopItem* item = &desktop.items[index];
     uint32_t x = (index % desktop.columns) * DESKTOP_CELL_WIDTH;
@@ -597,6 +618,7 @@ static void draw_window(const GuiWindow* window) {
         height = component->height < client_height - component->y
             ? component->height : client_height - component->y;
         if (component->type == GUI_COMPONENT_CELLS) {
+            console_set_rgb_clip(cx, cy, width, height);
             for (uint32_t row = 0U; row < GUI_CELL_ROWS && row * CELL_HEIGHT < height; row++) {
                 for (uint32_t col = 0U; col < GUI_CELL_COLUMNS && col * CELL_WIDTH < width; col++) {
                     const GuiCell* cell = &window->cells.cells[row][col];
@@ -606,31 +628,9 @@ static void draw_window(const GuiWindow* window) {
                         foreground = cell->background;
                         cell_background = cell->foreground;
                     }
-                    console_set_rgb_clip(cx, cy, width, height);
                     console_fill_rgb_rect(px, py, CELL_WIDTH, CELL_HEIGHT, cell_background);
-                    console_set_rgb_clip(px, py,
-                        width - col * CELL_WIDTH < CELL_WIDTH
-                            ? width - col * CELL_WIDTH : CELL_WIDTH,
-                        height - row * CELL_HEIGHT < CELL_HEIGHT
-                            ? height - row * CELL_HEIGHT : CELL_HEIGHT);
-                    if (!desktop.font_failed && cell->codepoint > 32U) {
-                        uint32_t codepoint = cell->codepoint;
-                        if (ttf_font_draw_codepoint(&desktop.font, codepoint,
-                                (int)px, (int)py, 14U, foreground) != 0) {
-                            codepoint = '?';
-                            if (ttf_font_draw_codepoint(&desktop.font, codepoint,
-                                    (int)px, (int)py, 14U, foreground) != 0) {
-                                ERROR_LOG("desktop TrueType cell rendering failed");
-                                desktop.font_failed = 1;
-                            }
-                        }
-                        if (!desktop.font_failed && (cell->attributes & GUI_CELL_BOLD)
-                            && ttf_font_draw_codepoint(&desktop.font, codepoint,
-                                (int)px + 1, (int)py, 14U, foreground) != 0) {
-                            ERROR_LOG("desktop TrueType bold cell rendering failed");
-                            desktop.font_failed = 1;
-                        }
-                    }
+                    if (cell->codepoint > 32U)
+                        draw_terminal_glyph(cell->codepoint, px, py, foreground, cell->attributes);
                     if (cell->attributes & GUI_CELL_UNDERLINE)
                         console_fill_rgb_rect(px, py + CELL_HEIGHT - 2U, CELL_WIDTH, 1U, foreground);
                 }
