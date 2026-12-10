@@ -204,6 +204,59 @@ and example. Esc returns from details or closes the browser; Q closes it
 immediately. Use `help <command>` for the same information as a short shell
 summary.
 
+PrismOS starts on the desktop, which lists the files and folders in `/DESKTOP`
+in a grid, with Prev/Next controls when they do not fit on one page. Click a GUI
+`.APP` to launch it, drag windows by their title bars, and click the close
+button to terminate an application. Use the **Console** button to return to the
+shell (this closes desktop applications); run `desktop` in the shell to reopen
+the desktop. Escape does not exit the desktop. Other files and
+folders can be browsed with File Manager, rather than opened directly from the
+desktop. File Manager can also launch GUI `.APP` files, preview other files,
+and create or delete files and empty folders. Filenames use FAT32 8.3 format;
+file previews show at most 256 bytes, with non-printable bytes shown as dots.
+
+Settings can switch between 800x600 and 1920x1080 immediately on QEMU's standard
+VGA device when its framebuffer and video memory support those modes. Other
+graphics devices retain their bootloader-selected mode and report that live
+switching is unavailable. Resolution changes last until reboot; the desktop
+background choice lasts until the desktop is closed. Neither is saved to disk.
+
+Desktop applications are native 32-bit user-mode executables loaded from real
+files. On first boot with no `/DESKTOP` directory, the boot media installs
+`TASKMNGR.APP`, `FILEMNGR.APP`, and `SETTINGS.APP` there without replacing
+existing files. Existing disks do not need to be rebuilt. Once `/DESKTOP`
+exists, deleting an app does not reinstall it automatically; copy a package
+from the boot media's `boot/apps` directory or `build/APPS` to restore it.
+Task Manager opens an app by its lowercase filename stem, searching `/DESKTOP`
+then `/APPS`, and lists desktop applications rather than kernel activities or
+resident drivers.
+Up to four user address-space slots are shared with isolated drivers; closing
+the desktop terminates its applications. Floating-point instructions are not
+available to these processes.
+
+To add an application, follow `src/apps/gui_user/task_manager.c`: implement
+`_start`, build a scene using the components and services in
+`src/apps/gui_user/sdk.h` and `src/apps/gui_protocol.h`, poll events, and yield
+when idle. The client area is 524 by 360 pixels; scenes contain at most 24
+components with printable ASCII text. Use nonzero IDs for interactive
+components. Each app has a 16 KiB stack and a private writable page at
+`PROCESS_DATA_ADDRESS`; its linked image is read-only, so writable global
+variables are rejected at link time. Wrap the linked binary in the Prism app
+header with `PRISM_APP_FLAG_GUI` and place it in `/DESKTOP` to show and launch
+it without registration. To supply an icon, set the header's `reserved` field
+to the file offset immediately after the executable image, and append 44 bytes:
+`ICON`, two little-endian 32-bit RGB colors (foreground then background), and
+16 big-endian 16-bit bitmap rows, most significant bit first. The desktop
+scales this 16x16 icon; older packages without icon metadata use a generic
+file icon. See `assets/images/*.icon` and the Makefile packaging rules.
+The older shell applications still use their existing built-in mechanism.
+
+The basic TrueType renderer supports ASCII, format-4 character maps, and
+simple and XY-positioned composite outlines; point-matched composites and
+font hinting are not supported.
+Run `make test-ttf test-mouse test-console-buffer test-gui-icon` to exercise the
+TrueType renderer, mouse event queue, desktop back buffer, and app icon parser.
+
 
 # Developing and Contributing to PrismOS
 > [!IMPORTANT]

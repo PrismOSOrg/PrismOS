@@ -37,6 +37,8 @@ typedef struct {
 } FramebufferInfo;
 
 void console_init(const FramebufferInfo* framebuffer);
+void console_get_framebuffer(FramebufferInfo* framebuffer);
+int console_resize_buffered(const FramebufferInfo* framebuffer);
 
 void console_clear(void);
 void console_clear_row(int row);
@@ -50,6 +52,15 @@ void console_set_color(VGA_Color fg, VGA_Color bg);
 void console_set_cursor_visible(int visible);
 void console_set_cursor(int x, int y);
 void console_draw_pixel(int x, int y, VGA_Color color);
+void console_draw_rgb_pixel(uint32_t x, uint32_t y, uint32_t rgb);
+void console_invert_pixel(uint32_t x, uint32_t y);
+void console_fill_rgb_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t rgb);
+void console_set_rgb_clip(uint32_t x, uint32_t y, uint32_t width, uint32_t height);
+void console_reset_rgb_clip(void);
+/* Route drawing to an off-screen buffer until console_end_buffering(). */
+int console_begin_buffering(void);
+void console_present_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height);
+void console_end_buffering(void);
 void console_tick(void);
 int console_get_x(void);
 int console_get_y(void);

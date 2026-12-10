@@ -16,6 +16,7 @@
 #include "net/network.h"
 #include "net/tcp.h"
 #include "apps/app_manager.h"
+#include "apps/gui_desktop.h"
 #include "apps/help_app.h"
 #include "apps/network_manager_app.h"
 #include "apps/package_manager.h"
@@ -70,6 +71,7 @@ static void command_help(const char* arguments);
 static void command_clear(const char* arguments);
 static void command_echo(const char* arguments);
 static void command_about(const char* arguments);
+static void command_desktop(const char* arguments);
 static void command_reboot(const char* arguments);
 static void command_shutdown(const char* arguments);
 static void command_comport(const char* arguments);
@@ -168,6 +170,7 @@ static const Command commands[] = {
     {{"clear", "Clears the visible console without changing the current directory or filesystem state.", "clear", "None.", "clear"}, command_clear},
     {{"comport", "Sends a line of text through the COM1 serial port, useful for external serial terminals and diagnostics.", "comport <text>", "text: message to transmit; spaces are included.", "comport test message"}, command_comport},
     {{"delete", "Removes a file or an empty directory. Non-empty directories cannot be removed.", "delete <path>", "path: existing file or empty directory path.", "delete /OLD.TXT"}, command_delete},
+    {{"desktop", "Opens the graphical desktop and its isolated applications.", "desktop", "No parameters. Use Console to return.", "desktop"}, command_desktop},
     {{"drive", "Lists physical ATA drives and capacities, or switches to a drive and mounts its first supported FAT32 volume. Partition slots are selected with partitions mount.", "drive [index]", "index: optional zero-based physical drive number shown by drive; it is not an MBR partition slot. Switching resets the current directory to root.", "drive 1"}, command_drive},
     {{"driver", "Runs, starts, lists, or stops PrismCC drivers.", "driver <run|start|list|stop> [path.pdr|id]", "run: synchronously execute a driver in the foreground. start: launch it as a resident service. list: show resident drivers. stop: request shutdown by driver ID.", "driver start /DRIVERS/SERIAL.PDR"}, command_driver},
     {{"echo", "Prints the command's remaining text to the console. Useful for quick shell messages.", "echo <text>", "text: message to display; spaces are preserved.", "echo Hello PrismOS"}, command_echo},
@@ -270,6 +273,15 @@ static void command_about(const char* arguments) {
     console_write("RAM: ");
     console_write_uint(total_memory_kb / 1024U);
     console_writeln(" MB");
+}
+
+static void command_desktop(const char* arguments) {
+    if (*arguments != '\0') {
+        console_writeln("Usage: desktop");
+        return;
+    }
+
+    if (gui_desktop_run() != 0) console_writeln("Desktop failed; returning to console.");
 }
 
 static uint32_t command_ratio_percent(uint32_t numerator, uint32_t denominator) {

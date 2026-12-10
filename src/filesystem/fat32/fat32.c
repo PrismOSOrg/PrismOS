@@ -495,7 +495,7 @@ static int find_entry_in_directory(
                     return 0;
                 }
 
-                if (first == 0xE5U || attr == FAT32_ATTR_LFN) {
+                if (first == 0xE5U) {
                     if (!has_free_slot) {
                         has_free_slot = 1;
                         *out_free_sector = start_sector + s;
@@ -503,6 +503,7 @@ static int find_entry_in_directory(
                     }
                     continue;
                 }
+                if (attr == FAT32_ATTR_LFN) continue;
 
                 if (memory_equal(&sector[offset], short_name, 11U)) {
                     out_match->sector = start_sector + s;
@@ -520,7 +521,7 @@ static int find_entry_in_directory(
         }
     }
 
-    return -1;
+    return cluster >= FAT32_CLUSTER_EOC_MIN ? 0 : -1;
 }
 
 static int resolve_directory_cluster(const char* abs_path, uint32_t* out_cluster) {
@@ -665,6 +666,23 @@ static int create_entry_in_directory(
 
     if (status != 0) {
         return -1;
+    }
+    if (free_sector == 0U) {
+        uint32_t last = parent_cluster;
+        uint32_t next;
+        uint32_t guard = 0U;
+        uint32_t allocated;
+        while (is_data_cluster(next = read_fat_entry(last))) {
+            last = next;
+            if (++guard > 4096U) return -1;
+        }
+        if (next < FAT32_CLUSTER_EOC_MIN || allocate_cluster(&allocated) != 0) return -1;
+        if (write_fat_entry(last, allocated) != 0) {
+            if (free_cluster_chain(allocated) != 0) ERROR_LOG("failed to release directory cluster");
+            return -1;
+        }
+        free_sector = cluster_to_sector(allocated);
+        free_offset = 0U;
     }
 
     memory_set(new_entry, 0, sizeof(new_entry));
@@ -1093,7 +1111,11 @@ int fat32_make_dir(const char* abs_path) {
         return -1;
     }
 
-    return create_entry_in_directory(parent, leaf, FAT32_ATTR_DIRECTORY, new_cluster, 0);
+    if (create_entry_in_directory(parent, leaf, FAT32_ATTR_DIRECTORY, new_cluster, 0) != 0) {
+        if (free_cluster_chain(new_cluster) != 0) ERROR_LOG("failed to release directory cluster");
+        return -1;
+    }
+    return 0;
 }
 
 int fat32_remove_file(const char* abs_path) {
@@ -1161,8 +1183,10 @@ int fat32_remove_dir(const char* abs_path) {
                     continue;
                 }
 
-                if (offset == 0U || offset == 32U) {
-                    continue;
+                if (first == '.') {
+                    uint32_t name_index = sector[offset + 1U] == '.' ? 2U : 1U;
+                    while (name_index < 11U && sector[offset + name_index] == ' ') name_index++;
+                    if (name_index == 11U) continue;
                 }
 
                 return -1;

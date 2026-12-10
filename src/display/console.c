@@ -2,10 +2,11 @@
 
 #include "console.h"
 #include "psf_font.h"
+#include "memory/pmm.h"
 
 #define FONT_WIDTH 8U
 #define FONT_HEIGHT 16U
-#define MAX_COLUMNS 160U
+#define MAX_COLUMNS 240U
 #define MAX_ROWS 120U
 
 typedef struct {
@@ -37,6 +38,10 @@ typedef struct {
 } Console;
 
 static Console console = {0, 0, COLOR_WHITE, COLOR_BLACK, 0, 0, 0, {0}, {{0}}, {{0}}, {{0}}};
+static uint32_t rgb_clip_x, rgb_clip_y, rgb_clip_right, rgb_clip_bottom;
+static int rgb_clip_enabled;
+static uint8_t* draw_buffer;
+static uint32_t draw_buffer_pages;
 
 static const uint32_t color_palette[16] = {
     0x000000U, 0x0000AAU, 0x00AA00U, 0x00AAAAU,
@@ -57,8 +62,7 @@ static uint32_t scale_component(uint8_t component, uint8_t mask_size) {
     return ((uint32_t)component * ((1U << mask_size) - 1U) + 127U) / 255U;
 }
 
-static uint32_t framebuffer_make_pixel(VGA_Color color) {
-    const uint32_t rgb = color_palette[color & 0x0FU];
+static uint32_t framebuffer_make_rgb_pixel(uint32_t rgb) {
     const uint8_t red = (uint8_t)((rgb >> 16) & 0xFFU);
     const uint8_t green = (uint8_t)((rgb >> 8) & 0xFFU);
     const uint8_t blue = (uint8_t)(rgb & 0xFFU);
@@ -68,8 +72,12 @@ static uint32_t framebuffer_make_pixel(VGA_Color color) {
         | (scale_component(blue, console.framebuffer.blue_mask_size) << console.framebuffer.blue_position);
 }
 
+static uint32_t framebuffer_make_pixel(VGA_Color color) {
+    return framebuffer_make_rgb_pixel(color_palette[color & 0x0FU]);
+}
+
 static uint8_t* framebuffer_base(void) {
-    return (uint8_t*)(uintptr_t)console.framebuffer.address;
+    return draw_buffer != 0 ? draw_buffer : (uint8_t*)(uintptr_t)console.framebuffer.address;
 }
 
 static uint32_t console_source_font_width(void) {
@@ -217,10 +225,22 @@ static void framebuffer_fill_rect(uint32_t x, uint32_t y, uint32_t width, uint32
     uint32_t row;
     uint32_t col;
 
-    if (!console.ready) {
+    if (!console.ready || x >= console.framebuffer.width || y >= console.framebuffer.height) {
         return;
     }
 
+    if (width > console.framebuffer.width - x) width = console.framebuffer.width - x;
+    if (height > console.framebuffer.height - y) height = console.framebuffer.height - y;
+    if (console.framebuffer.bytes_per_pixel == 4U
+        && ((uintptr_t)framebuffer_base() & 3U) == 0U
+        && (console.framebuffer.pitch & 3U) == 0U) {
+        for (row = 0; row < height; row++) {
+            uint32_t* pixels = (uint32_t*)(framebuffer_base()
+                + (y + row) * console.framebuffer.pitch) + x;
+            for (col = 0; col < width; col++) pixels[col] = color;
+        }
+        return;
+    }
     for (row = 0; row < height; row++) {
         for (col = 0; col < width; col++) {
             framebuffer_write_pixel(x + col, y + row, color);
@@ -380,6 +400,43 @@ void console_init(const FramebufferInfo* framebuffer) {
     }
 
     console_clear();
+}
+
+void console_get_framebuffer(FramebufferInfo* framebuffer) {
+    if (framebuffer == 0) return;
+    framebuffer->address = console.framebuffer.address;
+    framebuffer->width = console.framebuffer.width;
+    framebuffer->height = console.framebuffer.height;
+    framebuffer->pitch = console.framebuffer.pitch;
+    framebuffer->bytes_per_pixel = console.framebuffer.bytes_per_pixel;
+    framebuffer->red_position = console.framebuffer.red_position;
+    framebuffer->red_mask_size = console.framebuffer.red_mask_size;
+    framebuffer->green_position = console.framebuffer.green_position;
+    framebuffer->green_mask_size = console.framebuffer.green_mask_size;
+    framebuffer->blue_position = console.framebuffer.blue_position;
+    framebuffer->blue_mask_size = console.framebuffer.blue_mask_size;
+}
+
+int console_resize_buffered(const FramebufferInfo* framebuffer) {
+    uint32_t size, pages, old_pages;
+    uint8_t *buffer, *old_buffer;
+    if (draw_buffer == 0 || framebuffer == 0 || framebuffer->address == 0U
+        || framebuffer->width < FONT_WIDTH || framebuffer->height < FONT_HEIGHT
+        || framebuffer->bytes_per_pixel == 0U || framebuffer->bytes_per_pixel > 4U
+        || framebuffer->pitch == 0U
+        || framebuffer->width > framebuffer->pitch / framebuffer->bytes_per_pixel
+        || framebuffer->height > (0xFFFFFFFFU - 4095U) / framebuffer->pitch) return -1;
+    size = framebuffer->pitch * framebuffer->height;
+    pages = (size + 4095U) / 4096U;
+    buffer = pmm_alloc_pages_below(pages, 0x04000000ULL);
+    if (buffer == 0) return -1;
+    old_buffer = draw_buffer;
+    old_pages = draw_buffer_pages;
+    draw_buffer = buffer;
+    draw_buffer_pages = pages;
+    console_init(framebuffer);
+    pmm_free_pages(old_buffer, old_pages);
+    return 0;
 }
 
 void console_clear_row(int row) {
@@ -550,6 +607,124 @@ void console_draw_pixel(int x, int y, VGA_Color color) {
     }
 
     framebuffer_write_pixel((uint32_t)x, (uint32_t)y, framebuffer_make_pixel(color));
+}
+
+void console_draw_rgb_pixel(uint32_t x, uint32_t y, uint32_t rgb) {
+    if (!console.ready || x >= console.framebuffer.width || y >= console.framebuffer.height
+        || (rgb_clip_enabled && (x < rgb_clip_x || x >= rgb_clip_right
+            || y < rgb_clip_y || y >= rgb_clip_bottom))) {
+        return;
+    }
+
+    framebuffer_write_pixel(x, y, framebuffer_make_rgb_pixel(rgb));
+}
+
+static uint32_t framebuffer_component_mask(uint8_t position, uint8_t size) {
+    if (position >= 32U || size == 0U) return 0U;
+    if (size >= 32U - position) return 0xFFFFFFFFU << position;
+    return ((1U << size) - 1U) << position;
+}
+
+void console_invert_pixel(uint32_t x, uint32_t y) {
+    uint8_t* pixel;
+    uint32_t mask;
+
+    if (!console.ready || x >= console.framebuffer.width || y >= console.framebuffer.height
+        || console.framebuffer.bytes_per_pixel > 4U) {
+        return;
+    }
+
+    pixel = framebuffer_base() + y * console.framebuffer.pitch + x * console.framebuffer.bytes_per_pixel;
+    mask = framebuffer_component_mask(console.framebuffer.red_position, console.framebuffer.red_mask_size)
+        | framebuffer_component_mask(console.framebuffer.green_position, console.framebuffer.green_mask_size)
+        | framebuffer_component_mask(console.framebuffer.blue_position, console.framebuffer.blue_mask_size);
+    for (uint32_t i = 0U; i < console.framebuffer.bytes_per_pixel; i++) {
+        pixel[i] ^= (uint8_t)(mask >> (i * 8U));
+    }
+}
+
+void console_fill_rgb_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t rgb) {
+    if (!console.ready || x >= console.framebuffer.width || y >= console.framebuffer.height) {
+        return;
+    }
+
+    if (width > console.framebuffer.width - x) {
+        width = console.framebuffer.width - x;
+    }
+    if (height > console.framebuffer.height - y) {
+        height = console.framebuffer.height - y;
+    }
+
+    if (rgb_clip_enabled) {
+        uint32_t right = x + width, bottom = y + height;
+        if (x < rgb_clip_x) x = rgb_clip_x;
+        if (y < rgb_clip_y) y = rgb_clip_y;
+        if (right > rgb_clip_right) right = rgb_clip_right;
+        if (bottom > rgb_clip_bottom) bottom = rgb_clip_bottom;
+        if (right <= x || bottom <= y) return;
+        width = right - x;
+        height = bottom - y;
+    }
+    framebuffer_fill_rect(x, y, width, height, framebuffer_make_rgb_pixel(rgb));
+}
+
+void console_set_rgb_clip(uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
+    rgb_clip_x = x;
+    rgb_clip_y = y;
+    rgb_clip_right = width > 0xFFFFFFFFU - x ? 0xFFFFFFFFU : x + width;
+    rgb_clip_bottom = height > 0xFFFFFFFFU - y ? 0xFFFFFFFFU : y + height;
+    rgb_clip_enabled = 1;
+}
+
+void console_reset_rgb_clip(void) {
+    rgb_clip_enabled = 0;
+}
+
+int console_begin_buffering(void) {
+    uint32_t size;
+    if (!console.ready || draw_buffer != 0 || console.framebuffer.pitch == 0U
+        || console.framebuffer.bytes_per_pixel > 4U
+        || console.framebuffer.width > console.framebuffer.pitch / console.framebuffer.bytes_per_pixel
+        || console.framebuffer.height > (0xFFFFFFFFU - 4095U) / console.framebuffer.pitch) {
+        return -1;
+    }
+    size = console.framebuffer.pitch * console.framebuffer.height;
+    draw_buffer_pages = (size + 4095U) / 4096U;
+    draw_buffer = pmm_alloc_pages_below(draw_buffer_pages, 0x04000000ULL);
+    if (draw_buffer == 0) {
+        draw_buffer_pages = 0U;
+        return -1;
+    }
+    return 0;
+}
+
+void console_present_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
+    uint32_t bytes;
+    uint8_t* front = (uint8_t*)(uintptr_t)console.framebuffer.address;
+    if (draw_buffer == 0 || x >= console.framebuffer.width || y >= console.framebuffer.height) return;
+    if (width > console.framebuffer.width - x) width = console.framebuffer.width - x;
+    if (height > console.framebuffer.height - y) height = console.framebuffer.height - y;
+    bytes = width * console.framebuffer.bytes_per_pixel;
+    for (uint32_t row = 0U; row < height; row++) {
+        uint32_t offset = (y + row) * console.framebuffer.pitch + x * console.framebuffer.bytes_per_pixel;
+        const uint8_t* source = draw_buffer + offset;
+        volatile uint8_t* destination = front + offset;
+        if ((((uintptr_t)source | (uintptr_t)destination | bytes) & 3U) == 0U) {
+            const uint32_t* src = (const uint32_t*)source;
+            volatile uint32_t* dst = (volatile uint32_t*)destination;
+            for (uint32_t i = 0U; i < bytes / 4U; i++) dst[i] = src[i];
+        } else {
+            for (uint32_t i = 0U; i < bytes; i++) destination[i] = source[i];
+        }
+    }
+}
+
+void console_end_buffering(void) {
+    if (draw_buffer != 0) {
+        pmm_free_pages(draw_buffer, draw_buffer_pages);
+        draw_buffer = 0;
+        draw_buffer_pages = 0U;
+    }
 }
 
 void console_tick(void) {

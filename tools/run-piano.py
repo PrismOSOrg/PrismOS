@@ -11,6 +11,7 @@ from pathlib import Path
 DISK_SIZE = 64 * 1024 * 1024
 PARTITION_OFFSET = 2048 * 512
 SERIAL_READY = "shell_run entered"
+DESKTOP_READY = "desktop ready"
 COMPILE_DONE = "in-OS prismcc compile completed"
 COMPILE_FAILED = "in-OS prismcc compile failed"
 DRIVER_READY = "resident driver initialization completed"
@@ -65,7 +66,9 @@ def wait_for_log(log_path, marker, timeout, process, occurrences=1):
             if marker == COMPILE_DONE and COMPILE_FAILED in log:
                 raise RuntimeError(f"PrismCC compilation failed.\n{log}")
             if log.count(marker) >= occurrences:
-                return
+                return marker
+            if marker == DESKTOP_READY and SERIAL_READY in log:
+                return SERIAL_READY
         except FileNotFoundError:
             pass
         time.sleep(0.1)
@@ -101,6 +104,16 @@ def send_command(monitor, command):
     monitor.sendall(b"sendkey ret\n")
 
 
+def open_console(monitor):
+    # The standard QEMU boot mode is 800x600, with the pointer initially centered.
+    for dx, dy in ((100, 100), (100, 100), (100, 90), (50, 0)):
+        monitor.sendall(f"mouse_move {dx} {dy}\n".encode())
+        time.sleep(0.1)
+    monitor.sendall(b"mouse_button 1\n")
+    time.sleep(0.2)
+    monitor.sendall(b"mouse_button 0\n")
+
+
 def main():
     if len(sys.argv) != 5:
         raise RuntimeError("Usage: run-piano.py QEMU ISO DISK AUDIO_BACKEND")
@@ -126,6 +139,8 @@ def main():
     process = subprocess.Popen(qemu_arguments)
     try:
         monitor = monitor_connect(monitor_path, process)
+        if wait_for_log(serial_log, DESKTOP_READY, 45, process) == DESKTOP_READY:
+            open_console(monitor)
         wait_for_log(serial_log, SERIAL_READY, 45, process)
 
         send_command(monitor, "cc /ac97.c /drivers/ac97.pdr")
@@ -134,7 +149,7 @@ def main():
         wait_for_log(serial_log, COMPILE_DONE, 90, process, occurrences=2)
         send_command(monitor, "driver start /drivers/ac97.pdr")
         wait_for_log(serial_log, DRIVER_READY, 45, process)
-        send_command(monitor, "app-run /apps/piano.app")
+        send_command(monitor, "/apps/piano.app")
         wait_for_log(serial_log, APP_RUNNING, 45, process)
         monitor.close()
         print("Piano is running. Press Escape in QEMU to return to the shell; close QEMU to exit.")

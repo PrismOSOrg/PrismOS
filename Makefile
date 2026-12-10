@@ -21,7 +21,7 @@ QEMU_FLAGS=-boot order=d -cdrom $(BUILD)/os.iso \
 	-drive file=$(QEMU_DISK_IMAGE),format=$(QEMU_DISK_FORMAT),if=ide,index=0,media=disk \
 	-monitor none $(QEMU_DISPLAY_FLAGS)
 
-.PHONY: all run run-serial run-serial-log run-vhdx run-secondary run-net run-net-serial run-ac97 run-piano check-disk-unmounted mount-disk unmount-disk mount-vhdx unmount-vhdx prismcc new-builtin clean mac-build-image mac-build mac-run-build
+.PHONY: all run run-serial run-serial-log run-vhdx run-secondary run-net run-net-serial run-ac97 run-piano check-disk-unmounted mount-disk unmount-disk mount-vhdx unmount-vhdx prismcc new-builtin test-ttf test-mouse test-console-buffer test-gui-icon clean mac-build-image mac-build mac-run-build
 .DELETE_ON_ERROR:
 
 ifeq ($(HOST_OS),Darwin)
@@ -65,8 +65,13 @@ CORE_OBJS = \
 $(BUILD)/boot.o \
 $(BUILD)/kernel.o \
 $(BUILD)/console.o \
+$(BUILD)/bochs_display.o \
 $(BUILD)/psf_font.o \
+$(BUILD)/ttf_font.o \
+$(BUILD)/font_roboto.o \
 $(BUILD)/keyboard.o \
+$(BUILD)/mouse.o \
+$(BUILD)/mouse_queue.o \
 $(BUILD)/serial.o \
 $(BUILD)/comport.o \
 $(BUILD)/log.o \
@@ -87,6 +92,7 @@ $(BUILD)/idt.o \
 $(BUILD)/irq.o \
 $(BUILD)/interrupts.o \
 $(BUILD)/user_mode.o \
+$(BUILD)/process.o \
 $(BUILD)/user_mode_entry.o \
 $(BUILD)/ringbuf.o
 
@@ -122,8 +128,11 @@ $(patsubst src/apps/builtins/%.cpp,$(BUILD)/%.o,$(wildcard src/apps/builtins/*_a
 
 APP_OBJS = \
 $(BUILD)/app_loader.o \
+$(BUILD)/desktop_install.o \
 $(BUILD)/app_runtime.o \
 $(BUILD)/bytecode_vm.o \
+$(BUILD)/gui_desktop.o \
+$(BUILD)/gui_icon.o \
 $(BUILD)/user_driver_vm.o \
 $(BUILD)/prismcc_runtime.o \
 $(BUILD)/help_app.o \
@@ -211,6 +220,57 @@ $(BUILD)/string.o: src/util/string.c | $(BUILD)
 $(BUILD)/font_psf.o: assets/fonts/cp850-8x16.psf | $(BUILD)
 	objcopy -I binary -O elf32-i386 -B i386 $< $@
 
+$(BUILD)/font_roboto.o: assets/fonts/Roboto-Regular.ttf | $(BUILD)
+	objcopy -I binary -O elf32-i386 -B i386 $< $@
+
+$(BUILD)/user_driver_vm.o $(BUILD)/user_mode.o $(BUILD)/process.o: src/platform/user_mode.h
+
+$(BUILD)/gui_sdk.o: src/apps/gui_user/sdk.c src/apps/gui_user/sdk.h src/apps/gui_protocol.h | $(BUILD)
+	gcc $(CPPFLAGS) $(CFLAGS) -fno-asynchronous-unwind-tables -c $< -o $@
+
+$(BUILD)/gui_%.o: src/apps/gui_user/%.c src/apps/gui_user/sdk.h src/apps/gui_protocol.h | $(BUILD)
+	gcc $(CPPFLAGS) $(CFLAGS) -fno-asynchronous-unwind-tables -c $< -o $@
+
+$(BUILD)/gui_%.elf: $(BUILD)/gui_%.o $(BUILD)/gui_sdk.o boot/gui_app.ld
+	gcc -m32 -nostdlib -no-pie -Wl,--build-id=none -T boot/gui_app.ld $< $(BUILD)/gui_sdk.o -o $@
+
+$(BUILD)/gui_%.bin: $(BUILD)/gui_%.elf
+	objcopy -O binary $< $@
+
+$(BUILD)/APPS/TASKMNGR.APP: $(BUILD)/gui_task_manager.bin assets/images/taskmngr.icon | $(BUILD)/APPS
+	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=bytes.fromhex(open(sys.argv[3]).read()); assert len(icon)==44; open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "assets/images/taskmngr.icon"
+
+$(BUILD)/APPS/FILEMNGR.APP: $(BUILD)/gui_file_manager.bin assets/images/filemngr.icon | $(BUILD)/APPS
+	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=bytes.fromhex(open(sys.argv[3]).read()); assert len(icon)==44; open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "assets/images/filemngr.icon"
+
+$(BUILD)/APPS/SETTINGS.APP: $(BUILD)/gui_settings.bin assets/images/settings.icon | $(BUILD)/APPS
+	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=bytes.fromhex(open(sys.argv[3]).read()); assert len(icon)==44; open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "assets/images/settings.icon"
+
+$(BUILD)/ttf_font_test: tests/ttf_font_test.c src/display/ttf_font.c src/display/ttf_font.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/ttf_font_test.c src/display/ttf_font.c -o $@
+
+HOST_CC ?= cc
+test-ttf: $(BUILD)/ttf_font_test
+	$(BUILD)/ttf_font_test assets/fonts/Roboto-Regular.ttf
+
+$(BUILD)/mouse_queue_test: tests/mouse_queue_test.c src/input/mouse_queue.c src/input/mouse_queue.h src/input/mouse.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/mouse_queue_test.c src/input/mouse_queue.c -o $@
+
+test-mouse: $(BUILD)/mouse_queue_test
+	$(BUILD)/mouse_queue_test
+
+$(BUILD)/console_buffer_test: tests/console_buffer_test.c src/display/console.c src/display/console.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/console_buffer_test.c src/display/console.c -o $@
+
+test-console-buffer: $(BUILD)/console_buffer_test
+	$(BUILD)/console_buffer_test
+
+$(BUILD)/gui_icon_test: tests/gui_icon_test.c src/apps/gui_icon.c src/apps/gui_icon.h src/apps/app_format.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/gui_icon_test.c src/apps/gui_icon.c -o $@
+
+test-gui-icon: $(BUILD)/gui_icon_test
+	$(BUILD)/gui_icon_test
+
 # -------------------------
 # Link kernel
 # -------------------------
@@ -230,10 +290,13 @@ kernel.elf: $(KERNEL_OBJS) boot/linker.ld
 # -------------------------
 # ISO
 # -------------------------
-os.iso: kernel.elf boot/grub.cfg
-	mkdir -p $(ISO_DIR)/boot/grub
+GUI_APP_OUTPUTS = $(BUILD)/APPS/TASKMNGR.APP $(BUILD)/APPS/FILEMNGR.APP $(BUILD)/APPS/SETTINGS.APP
+
+os.iso: kernel.elf boot/grub.cfg $(GUI_APP_OUTPUTS)
+	mkdir -p $(ISO_DIR)/boot/grub $(ISO_DIR)/boot/apps
 	cp $(BUILD)/kernel.elf $(ISO_DIR)/boot/kernel.elf
 	cp boot/grub.cfg $(ISO_DIR)/boot/grub/grub.cfg
+	cp $(GUI_APP_OUTPUTS) $(ISO_DIR)/boot/apps/
 	grub-mkrescue -o $(BUILD)/os.iso $(ISO_DIR)
 
 # -------------------------
@@ -256,12 +319,12 @@ $(BUILD)/APPS/EDITOR.APP: | $(BUILD)/APPS
 $(BUILD)/APPS/IDE.APP: | $(BUILD)/APPS
 	python3 -c "import struct,sys; out_path, app_id = sys.argv[1], sys.argv[2].encode('ascii'); payload = app_id.ljust(6, b'\0')[:6]; header = struct.pack('<IHHIII', 0x50524953, 1, 0, 0, len(payload), 0); f = open(out_path, 'wb'); f.write(header); f.write(payload); f.close()" "$@" "IDE"
 
-$(BUILD)/disk.img: $(BUILTIN_APP_OUTPUTS)
+$(BUILD)/disk.img: $(BUILTIN_APP_OUTPUTS) | $(GUI_APP_OUTPUTS)
 	truncate -s 64M $@
 	printf 'label: dos\nunit: sectors\n\nstart=2048, size=129024, type=c, bootable\n' | sfdisk $@
 	mkfs.fat -F 32 -n PRISMOS --offset=2048 $@
 	mmd -i $@@@1048576 ::/APPS
-	mcopy -i $@@@1048576 -s $(BUILD)/APPS/*.APP ::/APPS/
+	mcopy -i $@@@1048576 $(BUILTIN_APP_OUTPUTS) ::/APPS/
 
 $(BUILD)/disk-secondary.img:
 	truncate -s 2G $@

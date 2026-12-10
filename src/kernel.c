@@ -6,6 +6,8 @@
 #include "shell/shell.h"
 #include "interrupts/interrupts.h"
 #include "input/keyboard.h"
+#include "input/mouse.h"
+#include "platform/process.h"
 #include "comport/comport.h"
 #include "memory/pmm.h"
 #include "memory/paging.h"
@@ -14,6 +16,8 @@
 #include "filesystem/vfs.h"
 #include "net/network.h"
 #include "apps/app_manager.h"
+#include "apps/desktop_install.h"
+#include "apps/gui_desktop.h"
 
 #include <stddef.h>
 #include "display/serial.h"
@@ -158,11 +162,17 @@ void main(void) {
     pmm_init(boot_info, &framebuffer);
     paging_init(&framebuffer);
 
-    // Shell startup marks readiness for user commands.
-    DEBUG_LOG("starting shell loop");
     interrupts_init();
+    if (mouse_init() != 0) {
+        WARNING_LOG("PS/2 mouse initialization failed");
+    }
     keyboard_init();
     comport_irq_init();
+    if (process_self_test() != 0) {
+        ERROR_LOG("isolated process scheduler self-test failed");
+    } else {
+        DEBUG_LOG("isolated process scheduler self-test passed");
+    }
 
     if (network_init() == 0) {
         DEBUG_LOG("network interface initialized");
@@ -184,10 +194,18 @@ void main(void) {
         if (app_manager_init() != 0) {
             ERROR_LOG("app manager init failed");
             console_writeln("Application manager initialization failed");
+        } else if (desktop_install_defaults(boot_info) != 0) {
+            ERROR_LOG("desktop app installation failed");
+            console_writeln("Desktop app installation failed; check the boot media and disk.");
         }
     }
 
-    shell_run();
+    if (gui_desktop_run() != 0) {
+        ERROR_LOG("desktop failed; starting console");
+        shell_run("Desktop failed; using the console.");
+    } else {
+        shell_run(0);
+    }
 }
 
 void __cxa_pure_virtual() { }

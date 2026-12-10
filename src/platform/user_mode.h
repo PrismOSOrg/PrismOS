@@ -8,6 +8,8 @@
 
 typedef enum {
     USER_SYSCALL_EXIT = 1,
+    USER_SYSCALL_PROCESS_YIELD = 2,
+    USER_SYSCALL_PROCESS_SERVICE = 3,
     USER_SYSCALL_DRIVER_SERIAL_WRITE = 0x100,
     USER_SYSCALL_DRIVER_SERIAL_READ,
     USER_SYSCALL_DRIVER_PORT_READ8,
@@ -46,6 +48,13 @@ typedef enum {
     USER_SYSCALL_DRIVER_PREEMPT_CHECK
 } user_syscall_number_t;
 
+#define USER_MODE_SUSPENDED (-3)
+
+typedef struct {
+    uint32_t edi, esi, ebp, ebx, edx, ecx, eax;
+    uint32_t eip, eflags, esp;
+} user_mode_saved_frame_t;
+
 typedef struct {
     uint32_t kernel_esp;
     int32_t status;
@@ -56,11 +65,17 @@ typedef struct {
     uint8_t stop_requested;
     uint8_t driver_runtime_handle;
     volatile uint8_t preempt_requested;
+    uint8_t process_enabled;
+    uint8_t suspended;
+    uint32_t process_id;
+    user_mode_saved_frame_t frame;
 } user_mode_context_t;
 
 int user_mode_enter(user_mode_context_t* context,
     const paging_user_space_t* address_space, uint32_t entry,
     uint32_t user_stack, uint32_t kernel_stack_top);
+int user_mode_resume(user_mode_context_t* context,
+    const paging_user_space_t* address_space, uint32_t kernel_stack_top);
 int user_mode_handle_exception(registers_t* regs);
 int user_mode_run_self_test(void);
 int user_mode_isolation_available(void);

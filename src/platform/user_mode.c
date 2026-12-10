@@ -1,4 +1,5 @@
 #include "platform/user_mode.h"
+#include "platform/process.h"
 
 #include <stddef.h>
 
@@ -18,6 +19,8 @@
 
 extern void user_mode_enter_asm(user_mode_context_t* context,
     uint32_t entry, uint32_t user_stack);
+extern void user_mode_resume_asm(user_mode_context_t* context,
+    const user_mode_saved_frame_t* frame);
 extern void user_mode_return_trampoline(void);
 extern uint8_t __user_vm_start;
 extern uint8_t __user_vm_end;
@@ -83,6 +86,19 @@ static void user_mode_return_to_kernel(registers_t* regs, int32_t status)
     regs->eflags = context->saved_eflags;
 }
 
+static void user_mode_suspend(registers_t* regs)
+{
+    user_mode_context_t* context = active_user_context;
+    const uint32_t* user_frame = (const uint32_t*)(regs + 1);
+    context->frame = (user_mode_saved_frame_t){
+        regs->edi, regs->esi, regs->ebp, regs->ebx, regs->edx, regs->ecx, regs->eax,
+        regs->eip, (regs->eflags & ~(0x3000U | 0x4000U | 0x20000U)) | 0x202U,
+        user_frame[0]
+    };
+    context->suspended = 1U;
+    user_mode_return_to_kernel(regs, USER_MODE_SUSPENDED);
+}
+
 int user_mode_enter(user_mode_context_t* context,
     const paging_user_space_t* address_space, uint32_t entry,
     uint32_t user_stack, uint32_t kernel_stack_top)
@@ -91,7 +107,8 @@ int user_mode_enter(user_mode_context_t* context,
     uint32_t flags;
 
     if (context == 0 || !paging_user_space_is_active(address_space)
-        || active_user_context != 0
+        || active_user_context != 0 || context->suspended != 0U
+        || (context->process_enabled != 0U && context->driver_services_enabled != 0U)
         || entry < PAGING_USER_BASE
         || entry >= PAGING_USER_BASE + PAGING_USER_SIZE
         || user_stack <= PAGING_USER_BASE
@@ -128,6 +145,34 @@ int user_mode_enter(user_mode_context_t* context,
     return context->status;
 }
 
+int user_mode_resume(user_mode_context_t* context,
+    const paging_user_space_t* address_space, uint32_t kernel_stack_top)
+{
+    uint32_t previous_kernel_stack;
+    uint32_t flags;
+    if (context == 0 || context->process_enabled == 0U || context->suspended == 0U
+        || context->driver_services_enabled != 0U || active_user_context != 0
+        || !paging_user_space_is_active(address_space)
+        || context->address_space_slot != address_space->slot
+        || kernel_stack_top == 0U || (kernel_stack_top & 0x0FU) != 0U) {
+        return -1;
+    }
+
+    __asm__ volatile ("pushfl; popl %0" : "=r"(flags) : : "memory");
+    context->saved_eflags = (flags & ~(0x3000U | 0x4000U | 0x20000U)) | 0x02U;
+    context->status = -1;
+    context->active = 1U;
+    context->suspended = 0U;
+    active_user_context = context;
+    previous_kernel_stack = gdt_get_kernel_stack();
+    gdt_set_kernel_stack(kernel_stack_top);
+    user_mode_resume_asm(context, &context->frame);
+    gdt_set_kernel_stack(previous_kernel_stack);
+    active_user_context = 0;
+    context->active = 0U;
+    return context->status;
+}
+
 void syscall_dispatcher(registers_t* regs)
 {
     user_mode_context_t* context;
@@ -145,6 +190,17 @@ void syscall_dispatcher(registers_t* regs)
     context = active_user_context;
     if (regs->eax == USER_SYSCALL_EXIT) {
         user_mode_return_to_kernel(regs, (int32_t)regs->ebx);
+        return;
+    }
+
+    if (context->process_enabled != 0U && regs->eax == USER_SYSCALL_PROCESS_YIELD) {
+        regs->eax = 0U;
+        user_mode_suspend(regs);
+        return;
+    }
+
+    if (context->process_enabled != 0U && regs->eax == USER_SYSCALL_PROCESS_SERVICE) {
+        regs->eax = (uint32_t)process_dispatch_service(context->process_id, regs->ebx, regs->ecx, regs->edx);
         return;
     }
 
@@ -518,5 +574,8 @@ void user_mode_request_preempt(registers_t* regs)
         && context->active != 0U
         && context->driver_services_enabled != 0U) {
         context->preempt_requested = 1U;
+    } else if (regs != 0 && (regs->cs & 3U) == 3U && context != 0
+        && context->active != 0U && context->process_enabled != 0U) {
+        user_mode_suspend(regs);
     }
 }

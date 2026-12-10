@@ -10,6 +10,7 @@
 #define BITMAP_BYTES (MAX_PAGES / 8U)
 
 #define MULTIBOOT_TAG_TYPE_END         0U
+#define MULTIBOOT_TAG_TYPE_MODULE      3U
 #define MULTIBOOT_TAG_TYPE_MMAP        6U
 #define MULTIBOOT_MEMORY_AVAILABLE     1U
 
@@ -20,6 +21,10 @@ typedef struct {
     uint32_t type;
     uint32_t size;
 } __attribute__((packed)) multiboot_tag_t;
+
+typedef struct {
+    uint32_t type, size, start, end;
+} __attribute__((packed)) multiboot_tag_module_t;
 
 typedef struct {
     uint32_t type;
@@ -214,6 +219,16 @@ void pmm_init(const void *multiboot_info, const FramebufferInfo *framebuffer)
     const uint32_t boot_info_start = (uint32_t)(uintptr_t)boot_info;
     const uint32_t boot_info_end = boot_info_start + total_size;
     reserve_range(boot_info_start, boot_info_end);
+
+    tag = (const multiboot_tag_t *)(boot_info + 8U);
+    while (tag < end && tag->type != MULTIBOOT_TAG_TYPE_END) {
+        if (tag->type == MULTIBOOT_TAG_TYPE_MODULE && tag->size >= sizeof(multiboot_tag_module_t)) {
+            const multiboot_tag_module_t *module = (const multiboot_tag_module_t *)tag;
+            if (module->end > module->start && module->end <= 0xFFFFF000U)
+                reserve_range(module->start, module->end);
+        }
+        tag = multiboot_next_tag(tag);
+    }
 
     const uint32_t kernel_start = (uint32_t)(uintptr_t)&__kernel_start;
     const uint32_t kernel_end = (uint32_t)(uintptr_t)&__kernel_end;

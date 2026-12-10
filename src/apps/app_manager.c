@@ -297,6 +297,10 @@ int app_manager_run_path(const char* app_abs_path, const char* args) {
         ERROR_LOG("driver package rejected as an app; use driver run");
         return -1;
     }
+    if ((image.header.flags & PRISM_APP_FLAG_GUI) != 0U) {
+        ERROR_LOG("GUI package must be launched from the desktop");
+        return -1;
+    }
 
     entry = image.image + image.entry_offset;
     entry_size = image.image_size - image.entry_offset;

@@ -1,6 +1,7 @@
 .section .text
 
 .global user_mode_enter_asm
+.global user_mode_resume_asm
 .global user_mode_return_trampoline
 .extern user_mode_return_stack
 
@@ -25,6 +26,37 @@ user_mode_enter_asm:
     pushl %ecx
     pushl $0x1B
     pushl $user_mode_user_trampoline
+    iret
+
+user_mode_resume_asm:
+    pushl %ebp
+    movl  %esp, %ebp
+    pushl %ebx
+    pushl %esi
+    pushl %edi
+    movl  8(%ebp), %eax
+    movl  %esp, (%eax)
+    movl  12(%ebp), %edx
+
+    pushl $0x23
+    pushl 36(%edx)
+    pushl 32(%edx)
+    pushl $0x1B
+    pushl 28(%edx)
+    movw  $0x23, %ax
+    movw  %ax, %ds
+    movw  %ax, %es
+    movw  %ax, %fs
+    movw  %ax, %gs
+    pushl 24(%edx)
+    pushl 20(%edx)
+    pushl 16(%edx)
+    pushl 12(%edx)
+    pushl $0
+    pushl 8(%edx)
+    pushl 4(%edx)
+    pushl 0(%edx)
+    popa
     iret
 
 .section .user_vm.text,"ax"

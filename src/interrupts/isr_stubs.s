@@ -106,6 +106,7 @@ isr128:
     pushl $0
     pushl $128
     pusha
+    cld
     movw  %ds, %ax
     pushl %eax
 
@@ -133,6 +134,7 @@ isr128:
  * ====================================================================== */
 isr_common_stub:
     pusha                       /* save edi,esi,ebp,esp,ebx,edx,ecx,eax */
+    cld
     movw  %ds,   %ax
     pushl %eax                  /* save data segment selector            */
 
@@ -161,6 +163,7 @@ isr_common_stub:
  * ====================================================================== */
 irq_common_stub:
     pusha
+    cld
     movw  %ds,   %ax
     pushl %eax
 

@@ -1,0 +1,800 @@
+#include "apps/gui_desktop.h"
+
+#include "apps/app_manager.h"
+#include "apps/app_loader.h"
+#include "apps/gui_protocol.h"
+#include "apps/gui_icon.h"
+#include "debug/log.h"
+#include "display/bochs_display.h"
+#include "display/console.h"
+#include "display/ttf_font.h"
+#include "filesystem/vfs.h"
+#include "input/keyboard.h"
+#include "input/mouse.h"
+#include "interrupts/interrupts.h"
+#include "net/network.h"
+#include "platform/process.h"
+#include "util/string.h"
+
+#define WINDOW_BACKGROUND 0x1C2532U
+#define WINDOW_HEADER 0x354A60U
+#define WINDOW_BORDER 0x7890A5U
+#define COMPONENT_BUTTON 0x40556BU
+#define COMPONENT_INPUT 0x101923U
+#define COMPONENT_ROW 0x263646U
+#define DESKTOP_TEXT 0xF1F4F7U
+#define WINDOW_WIDTH 536U
+#define WINDOW_HEIGHT 394U
+#define CLIENT_X 6U
+#define CLIENT_Y 28U
+#define CLIENT_WIDTH 524U
+#define CLIENT_HEIGHT 360U
+#define GUI_EVENT_QUEUE 32U
+#define DESKTOP_ITEMS_MAX 192U
+#define DESKTOP_CELL_WIDTH 100U
+#define DESKTOP_CELL_HEIGHT 100U
+#define STATUS_BUTTON_WIDTH 80U
+#define STATUS_ROW_HEIGHT 22U
+
+extern const uint8_t _binary_assets_fonts_Roboto_Regular_ttf_start[];
+extern const uint8_t _binary_assets_fonts_Roboto_Regular_ttf_end[];
+typedef struct {
+    char name[13];
+    uint8_t directory, has_icon;
+    uint8_t icon[PRISM_APP_ICON_SIZE];
+} DesktopItem;
+
+typedef struct {
+    uint32_t pid, x, y;
+    char id[GUI_APP_ID_MAX], name[GUI_APP_NAME_MAX];
+    GuiScene scene;
+    GuiEvent events[GUI_EVENT_QUEUE];
+    uint32_t head, tail;
+    int closing;
+} GuiWindow;
+
+typedef struct {
+    uint32_t width, height, cursor_x, cursor_y;
+    GuiWindow windows[PROCESS_MAX];
+    uint32_t order[PROCESS_MAX], window_count, focus;
+    TtfFont font;
+    char status[GUI_TEXT_MAX];
+    uint8_t buttons;
+    uint32_t capture_pid, capture_id, capture_app;
+    int capture_kind, dragging;
+    int32_t drag_x, drag_y;
+    int dirty, font_failed;
+    uint32_t background, theme, display_available;
+    uint32_t pending_width, pending_height, pending_pid;
+    uint32_t item_count, item_total, item_offset, page_size, columns;
+    int console_requested;
+    DesktopItem items[DESKTOP_ITEMS_MAX];
+} Desktop;
+
+enum { CAPTURE_NONE, CAPTURE_ICON, CAPTURE_CLOSE, CAPTURE_COMPONENT, CAPTURE_DRAG,
+    CAPTURE_PREV, CAPTURE_NEXT, CAPTURE_CONSOLE };
+static Desktop desktop;
+static GuiScene scene_buffer;
+static GuiDirectory directory_buffer;
+static GuiFileContent file_buffer;
+static int reload_desktop(void);
+
+static void copy_text(char* destination, const char* source, uint32_t capacity) {
+    uint32_t i = 0U;
+    if (capacity == 0U) return;
+    while (i + 1U < capacity && source[i] != '\0') {
+        destination[i] = source[i];
+        i++;
+    }
+    destination[i] = '\0';
+}
+
+static int is_app_name(const char* name) {
+    uint32_t length = 0U;
+    while (name[length] != '\0') length++;
+    return length >= 4U && strcmp(name + length - 4U, ".APP") == 0;
+}
+
+static int valid_text(const char* text, uint32_t capacity) {
+    for (uint32_t i = 0U; i < capacity; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (c == 0U) return 1;
+        if (c < 32U || c > 126U) return 0;
+    }
+    return 0;
+}
+
+static GuiWindow* find_window(uint32_t pid) {
+    for (uint32_t i = 0U; i < PROCESS_MAX; i++) {
+        if (desktop.windows[i].pid == pid && pid != 0U) return &desktop.windows[i];
+    }
+    return 0;
+}
+
+static void set_status(const char* text) {
+    copy_text(desktop.status, text, sizeof(desktop.status));
+    desktop.dirty = 1;
+}
+
+static int send_event(GuiWindow* window, GuiEvent event) {
+    uint32_t next = (window->head + 1U) % GUI_EVENT_QUEUE;
+    if (next == window->tail) {
+        WARNING_LOG("desktop application event queue full");
+        set_status("Application input queue full.");
+        return -1;
+    }
+    window->events[window->head] = event;
+    window->head = next;
+    return 0;
+}
+
+static void notify_tasks(void) {
+    for (uint32_t i = 0U; i < PROCESS_MAX; i++) {
+        GuiWindow* window = &desktop.windows[i];
+        if (window->pid != 0U) {
+            (void)send_event(window, (GuiEvent){GUI_EVENT_TASKS_CHANGED, 0U, 0, 0});
+        }
+    }
+}
+
+static void focus_window(uint32_t pid) {
+    for (uint32_t i = 0U; i < desktop.window_count; i++) {
+        if (desktop.order[i] == pid) {
+            if (i + 1U == desktop.window_count && desktop.focus == pid) return;
+            for (uint32_t j = i + 1U; j < desktop.window_count; j++) desktop.order[j - 1U] = desktop.order[j];
+            desktop.order[desktop.window_count - 1U] = pid;
+            desktop.focus = pid;
+            desktop.dirty = 1;
+            return;
+        }
+    }
+}
+
+static int open_app_path(const char* path) {
+    uint32_t slot, pid, length = 0U;
+    GuiWindow* window;
+    app_loader_image_t image;
+    const char* name = path;
+    for (const char* p = path; *p != '\0'; p++) if (*p == '/') name = p + 1;
+    while (name[length] != '\0' && name[length] != '.' && length + 1U < GUI_APP_ID_MAX) length++;
+    if (length == 0U) return -1;
+    if (desktop.window_count >= PROCESS_MAX) return -1;
+    for (slot = 0U; slot < PROCESS_MAX; slot++) if (desktop.windows[slot].pid == 0U) break;
+    if (slot == PROCESS_MAX || app_loader_load_image(path, &image) != 0
+        || image.header.flags != PRISM_APP_FLAG_GUI
+        || process_create(image.image, image.image_size, image.entry_offset, &pid) != 0) {
+        ERROR_LOG("desktop could not load GUI application");
+        return -1;
+    }
+    window = &desktop.windows[slot];
+    memset(window, 0, sizeof(*window));
+    window->pid = pid;
+    for (uint32_t i = 0U; i < length; i++) {
+        char c = name[i];
+        window->id[i] = c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
+        window->name[i] = c;
+    }
+    window->x = desktop.width > WINDOW_WIDTH ? (desktop.width - WINDOW_WIDTH) / 2U : 0U;
+    window->y = desktop.height > WINDOW_HEIGHT ? (desktop.height - WINDOW_HEIGHT) / 2U : 0U;
+    if (desktop.window_count > 0U && desktop.width > WINDOW_WIDTH + desktop.window_count * 18U)
+        window->x = (window->x + desktop.window_count * 18U) % (desktop.width - WINDOW_WIDTH + 1U);
+    if (desktop.window_count > 0U && desktop.height > WINDOW_HEIGHT + desktop.window_count * 18U)
+        window->y = (window->y + desktop.window_count * 18U) % (desktop.height - WINDOW_HEIGHT + 1U);
+    desktop.order[desktop.window_count++] = pid;
+    focus_window(pid);
+    notify_tasks();
+    return 0;
+}
+
+static int open_app_id(const char* id) {
+    char path[23] = "/DESKTOP/";
+    uint32_t length = 0U;
+    int is_directory;
+    while (id[length] != '\0' && length < 8U) {
+        char c = id[length];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) return -1;
+        path[9U + length] = c >= 'a' && c <= 'z' ? (char)(c - 'a' + 'A') : c;
+        length++;
+    }
+    if (length == 0U || id[length] != '\0') return -1;
+    copy_text(path + 9U + length, ".APP", sizeof(path) - 9U - length);
+    if (vfs_path_is_dir(path, &is_directory) == 0 && !is_directory) return open_app_path(path);
+    memcpy(path, "/APPS/", 6U);
+    for (uint32_t i = 0U; i < length + 5U; i++) path[6U + i] = path[9U + i];
+    return open_app_path(path);
+}
+static int close_window(uint32_t pid) {
+    GuiWindow* window = find_window(pid);
+    if (window == 0 || process_kill(pid) != 0) return -1;
+    for (uint32_t i = 0U; i < desktop.window_count; i++) {
+        if (desktop.order[i] == pid) {
+            for (uint32_t j = i + 1U; j < desktop.window_count; j++) desktop.order[j - 1U] = desktop.order[j];
+            desktop.window_count--;
+            break;
+        }
+    }
+    memset(window, 0, sizeof(*window));
+    if (desktop.focus == pid) desktop.focus = desktop.window_count ? desktop.order[desktop.window_count - 1U] : 0U;
+    if (desktop.capture_pid == pid) {
+        desktop.capture_kind = CAPTURE_NONE;
+        desktop.dragging = 0;
+    }
+    desktop.dirty = 1;
+    notify_tasks();
+    return 0;
+}
+
+static int directory_visitor(const vfs_entry_t* entry, void* context) {
+    GuiDirectory* directory = context;
+    if (strcmp(entry->name, ".") == 0 || strcmp(entry->name, "..") == 0) return 0;
+    if (directory->total >= directory->offset && directory->count < GUI_FILES_PER_PAGE) {
+        GuiFileEntry* target = &directory->entries[directory->count++];
+        copy_text(target->name, entry->name, sizeof(target->name));
+        target->directory = entry->is_directory;
+        target->size = entry->size;
+    }
+    directory->total++;
+    return 0;
+}
+
+static int desktop_visitor(const vfs_entry_t* entry, void* context) {
+    Desktop* state = context;
+    if (strcmp(entry->name, ".") == 0 || strcmp(entry->name, "..") == 0) return 0;
+    if (state->item_total >= state->item_offset && state->item_count < state->page_size) {
+        DesktopItem* item = &state->items[state->item_count++];
+        memset(item, 0, sizeof(*item));
+        copy_text(item->name, entry->name, sizeof(item->name));
+        item->directory = entry->is_directory;
+    }
+    state->item_total++;
+    return 0;
+}
+
+static uint32_t read_u32le(const uint8_t* bytes) {
+    return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8)
+        | ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+}
+
+static void read_item_icon(DesktopItem* item) {
+    char path[23] = "/DESKTOP/";
+    uint8_t header[PRISM_APP_HEADER_SIZE];
+    uint32_t count, total, offset;
+    if (item->directory) return;
+    copy_text(path + 9U, item->name, sizeof(path) - 9U);
+    if (vfs_read_file_segment(path, 0U, (char*)header, sizeof(header), &count, &total) != 0
+        || count != sizeof(header) || gui_icon_offset(header, total, &offset) != 0) return;
+    if (vfs_read_file_segment(path, offset, (char*)item->icon, sizeof(item->icon), &count, &total) == 0
+        && gui_icon_valid(item->icon, count))
+        item->has_icon = 1U;
+}
+
+static int reload_desktop(void) {
+    uint32_t rows;
+    desktop.capture_kind = CAPTURE_NONE;
+    desktop.columns = desktop.width / DESKTOP_CELL_WIDTH;
+    rows = desktop.height > 60U ? (desktop.height - 60U) / DESKTOP_CELL_HEIGHT : 0U;
+    if (desktop.columns == 0U) desktop.columns = 1U;
+    if (rows == 0U) rows = 1U;
+    desktop.page_size = desktop.columns > DESKTOP_ITEMS_MAX / rows ?
+        DESKTOP_ITEMS_MAX : desktop.columns * rows;
+    desktop.item_count = 0U;
+    desktop.item_total = 0U;
+    if (vfs_list("/DESKTOP", desktop_visitor, &desktop) != 0) {
+        ERROR_LOG("could not list desktop directory");
+        set_status("Cannot read /DESKTOP.");
+        return -1;
+    }
+    if (desktop.item_offset >= desktop.item_total && desktop.item_offset != 0U) {
+        desktop.item_offset = desktop.item_total == 0U ? 0U :
+            ((desktop.item_total - 1U) / desktop.page_size) * desktop.page_size;
+        desktop.item_count = desktop.item_total = 0U;
+        if (vfs_list("/DESKTOP", desktop_visitor, &desktop) != 0) {
+            ERROR_LOG("could not refresh desktop directory");
+            set_status("Cannot read /DESKTOP.");
+            return -1;
+        }
+    }
+    for (uint32_t i = 0U; i < desktop.item_count; i++) read_item_icon(&desktop.items[i]);
+    desktop.dirty = 1;
+    return 0;
+}
+
+static int valid_scene(const GuiScene* scene) {
+    if (scene->count > GUI_COMPONENT_MAX) return 0;
+    for (uint32_t i = 0U; i < scene->count; i++) {
+        const GuiComponent* c = &scene->components[i];
+        if (c->type < GUI_COMPONENT_LABEL || c->type > GUI_COMPONENT_ROW
+            || (c->type != GUI_COMPONENT_LABEL && c->id == 0U)
+            || c->width == 0U || c->height == 0U
+            || c->x >= CLIENT_WIDTH || c->y >= CLIENT_HEIGHT
+            || c->width > CLIENT_WIDTH - c->x || c->height > CLIENT_HEIGHT - c->y
+            || !valid_text(c->text, sizeof(c->text))) return 0;
+    }
+    return 1;
+}
+
+static int32_t desktop_service(uint32_t pid, uint32_t operation, uint32_t address, uint32_t extra) {
+    GuiWindow* window = find_window(pid);
+    if (window == 0) return -1;
+    if (operation == GUI_SERVICE_POLL) {
+        if (window->tail == window->head) return 0;
+        if (process_copy_to(pid, address, &window->events[window->tail], sizeof(GuiEvent)) != 0) return -1;
+        window->tail = (window->tail + 1U) % GUI_EVENT_QUEUE;
+        return 1;
+    }
+    if (operation == GUI_SERVICE_PRESENT) {
+        if (process_copy_from(pid, &scene_buffer, address, sizeof(scene_buffer)) != 0
+            || !valid_scene(&scene_buffer)) {
+            ERROR_LOG("desktop rejected an invalid application scene");
+            return -1;
+        }
+        window->scene = scene_buffer;
+        desktop.dirty = 1;
+        return 0;
+    }
+    if (operation == GUI_SERVICE_TASK_INFO) {
+        GuiTaskInfo task;
+        GuiWindow* target;
+        if (process_copy_from(pid, &task, address, sizeof(task)) != 0 || task.index >= PROCESS_MAX) return -1;
+        target = &desktop.windows[task.index];
+        if (target->pid == 0U) return -1;
+        task.pid = target->pid;
+        copy_text(task.id, target->id, sizeof(task.id));
+        copy_text(task.name, target->name, sizeof(task.name));
+        return process_copy_to(pid, address, &task, sizeof(task));
+    }
+    if (operation == GUI_SERVICE_TASK_OPEN) {
+        char id[GUI_APP_ID_MAX];
+        if (process_copy_from(pid, id, address, sizeof(id)) != 0 || !valid_text(id, sizeof(id))) return -1;
+        return open_app_id(id);
+    }
+    if (operation == GUI_SERVICE_TASK_OPEN_PATH) {
+        char path[GUI_PATH_MAX], normalized[GUI_PATH_MAX];
+        if (process_copy_from(pid, path, address, sizeof(path)) != 0
+            || !valid_text(path, sizeof(path)) || path[0] != '/'
+            || vfs_normalize_path("/", path, normalized, sizeof(normalized)) != 0) return -1;
+        return open_app_path(normalized);
+    }
+    if (operation == GUI_SERVICE_TASK_CLOSE) {
+        GuiWindow* target = find_window(extra);
+        if (target == 0) return -1;
+        if (target == window) {
+            target->closing = 1;
+            return 0;
+        }
+        return close_window(extra);
+    }
+    if (operation == GUI_SERVICE_DIRECTORY) {
+        if (process_copy_from(pid, &directory_buffer, address, sizeof(directory_buffer)) != 0
+            || !valid_text(directory_buffer.path, sizeof(directory_buffer.path))
+            || directory_buffer.path[0] != '/') return -1;
+        directory_buffer.count = 0U;
+        directory_buffer.total = 0U;
+        if (vfs_list(directory_buffer.path, directory_visitor, &directory_buffer) != 0) return -1;
+        return process_copy_to(pid, address, &directory_buffer, sizeof(directory_buffer));
+    }
+    if (operation == GUI_SERVICE_READ_FILE) {
+        if (process_copy_from(pid, &file_buffer, address, sizeof(file_buffer)) != 0
+            || !valid_text(file_buffer.path, sizeof(file_buffer.path))
+            || file_buffer.path[0] != '/') return -1;
+        if (vfs_read_file_segment(file_buffer.path, 0U, file_buffer.content, sizeof(file_buffer.content),
+                &file_buffer.size, &file_buffer.total) != 0) return -1;
+        return process_copy_to(pid, address, &file_buffer, sizeof(file_buffer));
+    }
+    if (operation >= GUI_SERVICE_CREATE_FILE && operation <= GUI_SERVICE_DELETE_DIRECTORY) {
+        char path[GUI_PATH_MAX], normalized[GUI_PATH_MAX];
+        if (process_copy_from(pid, path, address, sizeof(path)) != 0 || !valid_text(path, sizeof(path))
+            || path[0] != '/' || vfs_normalize_path("/", path, normalized, sizeof(normalized)) != 0
+            || normalized[1] == '\0') return -1;
+        int result;
+        switch (operation) {
+            case GUI_SERVICE_CREATE_FILE: result = vfs_touch(normalized); break;
+            case GUI_SERVICE_CREATE_DIRECTORY: result = vfs_mkdir(normalized); break;
+            case GUI_SERVICE_DELETE_FILE: result = vfs_rm(normalized); break;
+            default: result = vfs_rmdir(normalized); break;
+        }
+        if (result == 0) (void)reload_desktop();
+        return result;
+    }
+    if (operation == GUI_SERVICE_DISPLAY_INFO) {
+        GuiDisplayInfo info = {desktop.width, desktop.height, desktop.display_available, desktop.theme};
+        return process_copy_to(pid, address, &info, sizeof(info));
+    }
+    if (operation == GUI_SERVICE_DISPLAY_SET) {
+        GuiDisplayInfo info;
+        if (!desktop.display_available || desktop.pending_pid != 0U
+            || process_copy_from(pid, &info, address, sizeof(info)) != 0
+            || !((info.width == 800U && info.height == 600U)
+                || (info.width == 1920U && info.height == 1080U))) return -1;
+        desktop.pending_width = info.width;
+        desktop.pending_height = info.height;
+        desktop.pending_pid = pid;
+        return 0;
+    }
+    if (operation == GUI_SERVICE_THEME_SET) {
+        if (extra > 1U) return -1;
+        desktop.theme = extra;
+        desktop.background = extra ? 0x10243AU : 0x180A0EU;
+        desktop.dirty = 1;
+        return 0;
+    }
+    return -1;
+}
+
+static void draw_text(const char* text, uint32_t x, uint32_t y, uint32_t size,
+    uint32_t color, uint32_t background) {
+    if (!desktop.font_failed && ttf_font_draw_text(&desktop.font, text, (int)x, (int)y,
+            size, color, background) != 0) {
+        ERROR_LOG("desktop TrueType text rendering failed");
+        desktop.font_failed = 1;
+    }
+}
+
+static void draw_icon(uint32_t index) {
+    DesktopItem* item = &desktop.items[index];
+    uint32_t x = (index % desktop.columns) * DESKTOP_CELL_WIDTH;
+    uint32_t y = 20U + (index / desktop.columns) * DESKTOP_CELL_HEIGHT;
+    if (item->has_icon) {
+        uint32_t foreground = read_u32le(item->icon + 4U) & 0xFFFFFFU;
+        uint32_t background = read_u32le(item->icon + 8U) & 0xFFFFFFU;
+        for (uint32_t row = 0U; row < 16U; row++) {
+            uint16_t bits = (uint16_t)(((uint16_t)item->icon[12U + row * 2U] << 8)
+                | item->icon[13U + row * 2U]);
+            for (uint32_t col = 0U; col < 16U; col++)
+                console_fill_rgb_rect(x + 24U + col * 3U, y + row * 3U, 3U, 3U,
+                    (bits & (0x8000U >> col)) ? foreground : background);
+        }
+    } else if (item->directory) {
+        console_fill_rgb_rect(x + 24U, y + 8U, 48U, 36U, 0xD5A653U);
+        console_fill_rgb_rect(x + 24U, y + 3U, 22U, 8U, 0xD5A653U);
+    } else {
+        console_fill_rgb_rect(x + 30U, y, 36U, 48U, 0xC5CFDAU);
+        console_fill_rgb_rect(x + 36U, y + 12U, 24U, 3U, 0x40556BU);
+        console_fill_rgb_rect(x + 36U, y + 21U, 24U, 3U, 0x40556BU);
+    }
+    console_set_rgb_clip(x, y + 50U, DESKTOP_CELL_WIDTH, 22U);
+    draw_text(item->name, x + 3U, y + 51U, 12U, DESKTOP_TEXT, desktop.background);
+    console_reset_rgb_clip();
+}
+
+static void draw_window(const GuiWindow* window) {
+    uint32_t x = window->x, y = window->y;
+    console_fill_rgb_rect(x, y, WINDOW_WIDTH, WINDOW_HEIGHT, WINDOW_BORDER);
+    console_fill_rgb_rect(x + 1U, y + 1U, WINDOW_WIDTH - 2U, WINDOW_HEIGHT - 2U, WINDOW_BACKGROUND);
+    console_fill_rgb_rect(x + 1U, y + 1U, WINDOW_WIDTH - 2U, 25U, WINDOW_HEADER);
+    draw_text(window->name, x + 10U, y + 4U, 16U, DESKTOP_TEXT, WINDOW_HEADER);
+    console_fill_rgb_rect(x + WINDOW_WIDTH - 26U, y + 3U, 21U, 20U, 0x9B4D50U);
+    draw_text("X", x + WINDOW_WIDTH - 21U, y + 3U, 16U, DESKTOP_TEXT, 0x9B4D50U);
+    for (uint32_t i = 0U; i < window->scene.count; i++) {
+        const GuiComponent* component = &window->scene.components[i];
+        uint32_t cx = x + CLIENT_X + component->x, cy = y + CLIENT_Y + component->y;
+        uint32_t background = WINDOW_BACKGROUND;
+        if (component->type == GUI_COMPONENT_BUTTON) background = COMPONENT_BUTTON;
+        else if (component->type == GUI_COMPONENT_INPUT) background = COMPONENT_INPUT;
+        else if (component->type == GUI_COMPONENT_ROW) background = COMPONENT_ROW;
+        console_set_rgb_clip(x + CLIENT_X, y + CLIENT_Y, CLIENT_WIDTH, CLIENT_HEIGHT);
+        if (component->type != GUI_COMPONENT_LABEL) {
+            console_fill_rgb_rect(cx, cy, component->width, component->height, background);
+        }
+        console_set_rgb_clip(cx, cy, component->width, component->height);
+        draw_text(component->text, cx + 4U, cy + 3U, 16U, DESKTOP_TEXT, background);
+        console_reset_rgb_clip();
+    }
+}
+
+static void invert_cursor(uint32_t x, uint32_t y) {
+    static const uint16_t shape[] = {
+        0x8000U, 0xC000U, 0xE000U, 0xF000U, 0xF800U, 0xFC00U,
+        0xFE00U, 0xFF00U, 0xFF80U, 0xFC00U, 0xDC00U, 0x8E00U,
+        0x0E00U, 0x0700U, 0x0700U
+    };
+    for (uint32_t row = 0U; row < sizeof(shape) / sizeof(shape[0]) && row < desktop.height - y; row++) {
+        for (uint32_t col = 0U; col < 9U && col < desktop.width - x; col++) {
+            if (shape[row] & (0x8000U >> col)) console_invert_pixel(x + col, y + row);
+        }
+    }
+}
+
+static void draw_desktop(void) {
+    console_reset_rgb_clip();
+    console_fill_rgb_rect(0U, 0U, desktop.width, desktop.height, desktop.background);
+    for (uint32_t i = 0U; i < desktop.item_count; i++) draw_icon(i);
+    for (uint32_t i = 0U; i < desktop.window_count; i++) {
+        GuiWindow* window = find_window(desktop.order[i]);
+        if (window != 0) draw_window(window);
+    }
+    if (desktop.height > 22U) {
+        uint32_t reserved = desktop.width > 264U && desktop.item_total > desktop.page_size ? 264U : 88U;
+        console_set_rgb_clip(0U, desktop.height - 22U,
+            desktop.width > reserved ? desktop.width - reserved : 0U, 22U);
+        draw_text(desktop.status, 12U, desktop.height - 20U, 14U, DESKTOP_TEXT, desktop.background);
+        console_reset_rgb_clip();
+        if (desktop.width > 264U && desktop.item_total > desktop.page_size) {
+            draw_text("[ Prev ]", desktop.width - 260U, desktop.height - 20U, 14U, DESKTOP_TEXT, desktop.background);
+            draw_text("[ Next ]", desktop.width - 172U, desktop.height - 20U, 14U, DESKTOP_TEXT, desktop.background);
+        }
+        if (desktop.width >= 84U) {
+            console_fill_rgb_rect(desktop.width - 84U, desktop.height - 22U, STATUS_BUTTON_WIDTH, 20U, COMPONENT_BUTTON);
+            draw_text("Console", desktop.width - 78U, desktop.height - 20U, 14U, DESKTOP_TEXT, COMPONENT_BUTTON);
+        }
+    }
+    if (desktop.width != 0U && desktop.height != 0U) invert_cursor(desktop.cursor_x, desktop.cursor_y);
+    console_present_rect(0U, 0U, desktop.width, desktop.height);
+    desktop.dirty = 0;
+}
+
+static int in_rect(uint32_t x, uint32_t y, uint32_t left, uint32_t top, uint32_t width, uint32_t height) {
+    return x >= left && x - left < width && y >= top && y - top < height;
+}
+
+static uint32_t move_coordinate(uint32_t value, int32_t delta, uint32_t limit) {
+    if (delta < 0) {
+        uint32_t distance = (uint32_t)-delta;
+        return distance > value ? 0U : value - distance;
+    }
+    return (uint32_t)delta >= limit - value ? limit - 1U : value + (uint32_t)delta;
+}
+
+static GuiWindow* window_at(uint32_t x, uint32_t y) {
+    for (uint32_t i = desktop.window_count; i > 0U; i--) {
+        GuiWindow* window = find_window(desktop.order[i - 1U]);
+        if (window != 0 && in_rect(x, y, window->x, window->y, WINDOW_WIDTH, WINDOW_HEIGHT)) return window;
+    }
+    return 0;
+}
+
+static uint32_t component_at(const GuiWindow* window, uint32_t x, uint32_t y) {
+    for (uint32_t i = window->scene.count; i > 0U; i--) {
+        const GuiComponent* c = &window->scene.components[i - 1U];
+        if (c->type != GUI_COMPONENT_LABEL && in_rect(x, y, window->x + CLIENT_X + c->x,
+                window->y + CLIENT_Y + c->y, c->width, c->height)) return c->id;
+    }
+    return 0U;
+}
+
+static void mouse_press(void) {
+    GuiWindow* window;
+    desktop.capture_kind = CAPTURE_NONE;
+    if (desktop.width >= 84U && desktop.height > STATUS_ROW_HEIGHT
+        && in_rect(desktop.cursor_x, desktop.cursor_y, desktop.width - 84U,
+            desktop.height - STATUS_ROW_HEIGHT, STATUS_BUTTON_WIDTH, STATUS_ROW_HEIGHT)) {
+        desktop.capture_kind = CAPTURE_CONSOLE;
+        return;
+    }
+    if (desktop.width > 264U && desktop.height > STATUS_ROW_HEIGHT
+        && desktop.item_total > desktop.page_size
+        && in_rect(desktop.cursor_x, desktop.cursor_y, desktop.width - 260U,
+            desktop.height - STATUS_ROW_HEIGHT, STATUS_BUTTON_WIDTH, STATUS_ROW_HEIGHT)) {
+        desktop.capture_kind = CAPTURE_PREV;
+        return;
+    }
+    if (desktop.width > 264U && desktop.height > STATUS_ROW_HEIGHT
+        && desktop.item_total > desktop.page_size
+        && in_rect(desktop.cursor_x, desktop.cursor_y, desktop.width - 172U,
+            desktop.height - STATUS_ROW_HEIGHT, STATUS_BUTTON_WIDTH, STATUS_ROW_HEIGHT)) {
+        desktop.capture_kind = CAPTURE_NEXT;
+        return;
+    }
+    window = window_at(desktop.cursor_x, desktop.cursor_y);
+    if (window != 0) {
+        focus_window(window->pid);
+        desktop.capture_pid = window->pid;
+        if (in_rect(desktop.cursor_x, desktop.cursor_y, window->x + WINDOW_WIDTH - 26U, window->y + 3U, 21U, 20U)) {
+            desktop.capture_kind = CAPTURE_CLOSE;
+        } else if (in_rect(desktop.cursor_x, desktop.cursor_y, window->x, window->y, WINDOW_WIDTH, 27U)) {
+            desktop.capture_kind = CAPTURE_DRAG;
+            desktop.dragging = 1;
+            desktop.drag_x = (int32_t)(desktop.cursor_x - window->x);
+            desktop.drag_y = (int32_t)(desktop.cursor_y - window->y);
+        } else {
+            desktop.capture_id = component_at(window, desktop.cursor_x, desktop.cursor_y);
+            if (desktop.capture_id != 0U) desktop.capture_kind = CAPTURE_COMPONENT;
+        }
+        return;
+    }
+    desktop.focus = 0U;
+    for (uint32_t i = 0U; i < desktop.item_count; i++) {
+        if (in_rect(desktop.cursor_x, desktop.cursor_y,
+                (i % desktop.columns) * DESKTOP_CELL_WIDTH,
+                20U + (i / desktop.columns) * DESKTOP_CELL_HEIGHT, DESKTOP_CELL_WIDTH, 75U)) {
+            desktop.capture_kind = CAPTURE_ICON;
+            desktop.capture_app = i;
+            break;
+        }
+    }
+}
+
+static void mouse_release(void) {
+    GuiWindow* window = find_window(desktop.capture_pid);
+    if (desktop.capture_kind == CAPTURE_ICON && window_at(desktop.cursor_x, desktop.cursor_y) == 0
+        && desktop.capture_app < desktop.item_count
+        && in_rect(desktop.cursor_x, desktop.cursor_y,
+            (desktop.capture_app % desktop.columns) * DESKTOP_CELL_WIDTH,
+            20U + (desktop.capture_app / desktop.columns) * DESKTOP_CELL_HEIGHT, DESKTOP_CELL_WIDTH, 75U)) {
+        DesktopItem* item = &desktop.items[desktop.capture_app];
+        char path[23] = "/DESKTOP/";
+        copy_text(path + 9U, item->name, sizeof(path) - 9U);
+        if (item->directory) set_status("Open folders using File Manager.");
+        else if (!is_app_name(item->name)) set_status("Open files using File Manager.");
+        else if (open_app_path(path) != 0) set_status("Could not open GUI application.");
+    } else if (desktop.capture_kind == CAPTURE_CONSOLE && desktop.width >= 84U && desktop.height > STATUS_ROW_HEIGHT
+        && in_rect(desktop.cursor_x, desktop.cursor_y, desktop.width - 84U,
+            desktop.height - STATUS_ROW_HEIGHT, STATUS_BUTTON_WIDTH, STATUS_ROW_HEIGHT)) {
+        desktop.console_requested = 1;
+    } else if (desktop.capture_kind == CAPTURE_PREV && desktop.item_offset > 0U
+        && in_rect(desktop.cursor_x, desktop.cursor_y, desktop.width - 260U, desktop.height - 22U, 80U, 22U)) {
+        desktop.item_offset = desktop.item_offset > desktop.page_size ? desktop.item_offset - desktop.page_size : 0U;
+        (void)reload_desktop();
+    } else if (desktop.capture_kind == CAPTURE_NEXT
+        && desktop.item_offset + desktop.item_count < desktop.item_total
+        && in_rect(desktop.cursor_x, desktop.cursor_y, desktop.width - 172U, desktop.height - 22U, 80U, 22U)) {
+        desktop.item_offset += desktop.page_size;
+        (void)reload_desktop();
+    } else if (desktop.capture_kind == CAPTURE_CLOSE && window != 0
+        && window_at(desktop.cursor_x, desktop.cursor_y) == window
+        && in_rect(desktop.cursor_x, desktop.cursor_y, window->x + WINDOW_WIDTH - 26U, window->y + 3U, 21U, 20U)) {
+        if (close_window(window->pid) != 0) set_status("Could not close task.");
+    } else if (desktop.capture_kind == CAPTURE_COMPONENT && window != 0
+        && window_at(desktop.cursor_x, desktop.cursor_y) == window
+        && component_at(window, desktop.cursor_x, desktop.cursor_y) == desktop.capture_id) {
+        (void)send_event(window, (GuiEvent){GUI_EVENT_CLICK, desktop.capture_id, 0, 0});
+    }
+    desktop.capture_kind = CAPTURE_NONE;
+    desktop.dragging = 0;
+}
+
+static void mouse_event(const MouseEvent* event, int result) {
+    int down = (event->buttons & MOUSE_BUTTON_LEFT) != 0U;
+    int was_down = (desktop.buttons & MOUSE_BUTTON_LEFT) != 0U;
+    if (result < 0) {
+        WARNING_LOG("desktop mouse event queue overflow");
+        desktop.capture_kind = CAPTURE_NONE;
+        desktop.dragging = 0;
+        set_status("Mouse input overflow; action cancelled.");
+    } else {
+        desktop.cursor_x = move_coordinate(desktop.cursor_x, event->dx, desktop.width);
+        desktop.cursor_y = move_coordinate(desktop.cursor_y, event->dy, desktop.height);
+        if (desktop.dragging && down) {
+            GuiWindow* window = find_window(desktop.capture_pid);
+            if (window != 0) {
+                int32_t x = (int32_t)desktop.cursor_x - desktop.drag_x;
+                int32_t y = (int32_t)desktop.cursor_y - desktop.drag_y;
+                uint32_t max_x = desktop.width > WINDOW_WIDTH ? desktop.width - WINDOW_WIDTH : 0U;
+                uint32_t max_y = desktop.height > WINDOW_HEIGHT ? desktop.height - WINDOW_HEIGHT : 0U;
+                uint32_t new_x = x < 0 ? 0U : (uint32_t)x > max_x ? max_x : (uint32_t)x;
+                uint32_t new_y = y < 0 ? 0U : (uint32_t)y > max_y ? max_y : (uint32_t)y;
+                if (window->x != new_x || window->y != new_y) {
+                    window->x = new_x;
+                    window->y = new_y;
+                    desktop.dirty = 1;
+                }
+            }
+        }
+        if (down && !was_down) mouse_press();
+        if (!down && was_down) mouse_release();
+    }
+    desktop.buttons = event->buttons;
+}
+
+static void apply_display_request(void) {
+    GuiWindow* requester;
+    if (desktop.pending_pid == 0U) return;
+    requester = find_window(desktop.pending_pid);
+    if ((desktop.pending_width == desktop.width && desktop.pending_height == desktop.height)
+        || bochs_display_set_mode(desktop.pending_width, desktop.pending_height) == 0) {
+        desktop.width = desktop.pending_width;
+        desktop.height = desktop.pending_height;
+        desktop.item_offset = 0U;
+        (void)reload_desktop();
+        if (desktop.cursor_x >= desktop.width) desktop.cursor_x = desktop.width - 1U;
+        if (desktop.cursor_y >= desktop.height) desktop.cursor_y = desktop.height - 1U;
+        for (uint32_t i = 0U; i < PROCESS_MAX; i++) {
+            GuiWindow* window = &desktop.windows[i];
+            uint32_t max_x = desktop.width > WINDOW_WIDTH ? desktop.width - WINDOW_WIDTH : 0U;
+            uint32_t max_y = desktop.height > WINDOW_HEIGHT ? desktop.height - WINDOW_HEIGHT : 0U;
+            if (window->x > max_x) window->x = max_x;
+            if (window->y > max_y) window->y = max_y;
+        }
+        desktop.capture_kind = CAPTURE_NONE;
+        desktop.dragging = 0;
+        console_set_cursor_visible(0);
+        set_status("Resolution changed.");
+        if (requester != 0) (void)send_event(requester, (GuiEvent){GUI_EVENT_REFRESH, 0U, 0, 0});
+    } else {
+        set_status("Resolution change failed; previous mode restored.");
+        if (requester != 0) (void)send_event(requester, (GuiEvent){GUI_EVENT_REFRESH, 0U, -1, 0});
+    }
+    desktop.pending_pid = 0U;
+}
+
+int gui_desktop_run(void) {
+    const uint8_t* font_start = _binary_assets_fonts_Roboto_Regular_ttf_start;
+    const uint8_t* font_end = _binary_assets_fonts_Roboto_Regular_ttf_end;
+    uint32_t last_tick = system_uptime_ms();
+    int running = 1;
+    int cleanup_failed = 0;
+    memset(&desktop, 0, sizeof(desktop));
+    desktop.width = console_get_framebuffer_width();
+    desktop.height = console_get_framebuffer_height();
+    desktop.background = 0x180A0EU;
+    desktop.display_available = (uint32_t)bochs_display_available();
+    if (desktop.width == 0U || desktop.height == 0U
+        || ttf_font_init(&desktop.font, font_start, (uint32_t)(font_end - font_start)) != 0) {
+        ERROR_LOG("desktop requires a framebuffer and TrueType font");
+        return -1;
+    }
+    desktop.cursor_x = desktop.width / 2U;
+    desktop.cursor_y = desktop.height / 2U;
+    desktop.buttons = mouse_reset_events();
+    copy_text(desktop.status, "Files in /DESKTOP.", sizeof(desktop.status));
+    (void)reload_desktop();
+    console_set_color(COLOR_BLACK, COLOR_BLACK);
+    console_clear();
+    console_set_cursor_visible(0);
+    if (console_begin_buffering() != 0) {
+        ERROR_LOG("desktop could not allocate a framebuffer back buffer");
+        console_set_color(COLOR_WHITE, COLOR_BLACK);
+        console_clear();
+        console_set_cursor_visible(1);
+        return -1;
+    }
+    process_set_service_handler(desktop_service);
+    draw_desktop();
+    DEBUG_LOG("desktop ready");
+    while (running) {
+        KeyEvent key;
+        MouseEvent mouse;
+        int mouse_result, had_mouse = 0;
+        uint32_t old_x = desktop.cursor_x, old_y = desktop.cursor_y;
+        network_poll();
+        app_manager_driver_tick();
+        key = keyboard_poll_event();
+        if (key.type != KEY_EVENT_NONE && desktop.focus != 0U) {
+            GuiWindow* window = find_window(desktop.focus);
+            if (window != 0) (void)send_event(window, (GuiEvent){GUI_EVENT_KEY, 0U, key.type, key.character});
+        }
+        for (uint32_t i = 0U; running && i < 128U; i++) {
+            mouse_result = mouse_poll_event(&mouse);
+            if (mouse_result == 0) break;
+            had_mouse = 1;
+            mouse_event(&mouse, mouse_result);
+            if (desktop.console_requested) running = 0;
+        }
+        if (running && system_uptime_ms() != last_tick) {
+            last_tick = system_uptime_ms();
+            (void)process_schedule();
+            apply_display_request();
+            for (uint32_t i = 0U; i < PROCESS_MAX; i++) {
+                GuiWindow* window = &desktop.windows[i];
+                ProcessInfo info;
+                if (window->pid != 0U && (window->closing
+                    || (process_get_info(window->pid, &info) == 0 && info.state == PROCESS_EXITED))) {
+                    if (!window->closing) set_status("Application exited.");
+                    if (close_window(window->pid) != 0) ERROR_LOG("desktop could not release an application");
+                }
+            }
+        }
+        if (running && desktop.dirty) draw_desktop();
+        else if (running && had_mouse && (old_x != desktop.cursor_x || old_y != desktop.cursor_y)) {
+            invert_cursor(old_x, old_y);
+            invert_cursor(desktop.cursor_x, desktop.cursor_y);
+            console_present_rect(old_x, old_y, 9U, 15U);
+            console_present_rect(desktop.cursor_x, desktop.cursor_y, 9U, 15U);
+        }
+        if (running && key.type == KEY_EVENT_NONE && !had_mouse) __asm__ volatile("hlt");
+    }
+    while (desktop.window_count > 0U) {
+        if (close_window(desktop.order[desktop.window_count - 1U]) != 0) {
+            ERROR_LOG("desktop failed to stop an application");
+            cleanup_failed = 1;
+            break;
+        }
+    }
+    process_set_service_handler(0);
+    console_reset_rgb_clip();
+    console_end_buffering();
+    console_set_color(COLOR_WHITE, COLOR_BLACK);
+    console_clear();
+    console_set_cursor_visible(1);
+    return cleanup_failed ? -1 : 0;
+}

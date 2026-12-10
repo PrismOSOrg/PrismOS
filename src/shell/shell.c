@@ -436,12 +436,13 @@ static void shell_handle_event(KeyEvent event) {
     }
 }
 
-void shell_run(void) {
+void shell_run(const char* startup_notice) {
     DEBUG_LOG("shell_run entered");
     console_clear();
     console_set_color(COLOR_LIGHT_GREEN, COLOR_BLACK);
     console_writeln("PrismOS Loaded!");
     console_set_color(COLOR_WHITE, COLOR_BLACK);
+    if (startup_notice != 0) console_writeln(startup_notice);
     console_writeln("Type 'help' for commands.");
     console_writeln("");
     shell_show_prompt();

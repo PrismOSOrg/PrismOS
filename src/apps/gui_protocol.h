@@ -1,0 +1,79 @@
+#ifndef PRISMOS_APPS_GUI_PROTOCOL_H
+#define PRISMOS_APPS_GUI_PROTOCOL_H
+
+#include <stdint.h>
+
+#define GUI_COMPONENT_MAX 24U
+#define GUI_TEXT_MAX 64U
+#define GUI_APP_ID_MAX 16U
+#define GUI_APP_NAME_MAX 32U
+#define GUI_PATH_MAX 128U
+#define GUI_FILES_PER_PAGE 10U
+
+enum {
+    GUI_SERVICE_POLL = 1,
+    GUI_SERVICE_PRESENT,
+    GUI_SERVICE_TASK_INFO,
+    GUI_SERVICE_TASK_OPEN,
+    GUI_SERVICE_TASK_CLOSE,
+    GUI_SERVICE_DIRECTORY,
+    GUI_SERVICE_READ_FILE,
+    GUI_SERVICE_CREATE_FILE,
+    GUI_SERVICE_CREATE_DIRECTORY,
+    GUI_SERVICE_DELETE_FILE,
+    GUI_SERVICE_DELETE_DIRECTORY,
+    GUI_SERVICE_DISPLAY_INFO,
+    GUI_SERVICE_DISPLAY_SET,
+    GUI_SERVICE_THEME_SET,
+    GUI_SERVICE_TASK_OPEN_PATH
+};
+
+enum { GUI_EVENT_NONE = 0, GUI_EVENT_CLICK, GUI_EVENT_KEY, GUI_EVENT_REFRESH, GUI_EVENT_TASKS_CHANGED };
+enum { GUI_COMPONENT_LABEL = 1, GUI_COMPONENT_BUTTON, GUI_COMPONENT_INPUT, GUI_COMPONENT_ROW };
+
+typedef struct {
+    uint32_t type, id;
+    int32_t key_type;
+    char character;
+} GuiEvent;
+
+typedef struct {
+    uint32_t type, id;
+    uint16_t x, y, width, height;
+    char text[GUI_TEXT_MAX];
+} GuiComponent;
+
+typedef struct {
+    uint32_t count;
+    GuiComponent components[GUI_COMPONENT_MAX];
+} GuiScene;
+
+typedef struct {
+    uint32_t index, pid;
+    char id[GUI_APP_ID_MAX];
+    char name[GUI_APP_NAME_MAX];
+} GuiTaskInfo;
+
+typedef struct {
+    uint32_t width, height, switchable, theme;
+} GuiDisplayInfo;
+
+typedef struct {
+    char name[13];
+    uint8_t directory;
+    uint32_t size;
+} GuiFileEntry;
+
+typedef struct {
+    char path[GUI_PATH_MAX];
+    uint32_t offset, count, total;
+    GuiFileEntry entries[GUI_FILES_PER_PAGE];
+} GuiDirectory;
+
+typedef struct {
+    char path[GUI_PATH_MAX];
+    uint32_t size, total;
+    char content[256];
+} GuiFileContent;
+
+#endif

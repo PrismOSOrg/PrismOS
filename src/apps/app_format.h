@@ -6,6 +6,7 @@
 #define PRISM_APP_MAGIC 0x50524953U /* 'PRIS' */
 #define PRISM_APP_FORMAT_VERSION 1U
 #define PRISM_APP_FLAG_DRIVER 0x0001U
+#define PRISM_APP_FLAG_GUI 0x0002U
 
 typedef struct {
     uint32_t magic;
@@ -17,6 +18,8 @@ typedef struct {
 } prism_app_header_t;
 
 #define PRISM_APP_HEADER_SIZE 20U
+#define PRISM_APP_ICON_MAGIC 0x4E4F4349U
+#define PRISM_APP_ICON_SIZE 44U
 
 #define BCVM_MAGIC 0x4D564342U /* 'BCVM' */
 #define BCVM_MIN_COMPATIBLE_VERSION 2U
