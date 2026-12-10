@@ -39,6 +39,8 @@ void partition_context_restore(const partition_context_t* context);
 /* Scans the primary MBR table and selects the first valid FAT32 volume.
  * Legacy FAT32 volumes formatted directly on the drive are also supported. */
 int partition_manager_init(void);
+/* Replaces the current drive layout with one FAT32 partition and formats it. */
+int partition_manager_format_default_disk(void);
 uint32_t partition_manager_count(void);
 int partition_manager_get(uint32_t index, partition_info_t* out_partition);
 int partition_manager_is_superfloppy(void);

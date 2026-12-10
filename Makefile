@@ -21,7 +21,7 @@ QEMU_FLAGS=-boot order=d -cdrom $(BUILD)/os.iso \
 	-drive file=$(QEMU_DISK_IMAGE),format=$(QEMU_DISK_FORMAT),if=ide,index=0,media=disk \
 	-monitor none $(QEMU_DISPLAY_FLAGS)
 
-.PHONY: all run run-serial run-serial-log run-vhdx run-secondary run-net run-net-serial run-ac97 run-piano check-disk-unmounted mount-disk unmount-disk mount-vhdx unmount-vhdx prismcc new-builtin test-ttf test-mouse test-console-buffer test-gui-icon test-gui-cells test-pty test-terminal-session test-terminal-emulator test-filesystem-service clean mac-build-image mac-build mac-run-build
+.PHONY: all run run-serial run-serial-log run-vhdx run-secondary run-net run-net-serial run-ac97 run-piano check-disk-unmounted mount-disk unmount-disk mount-vhdx unmount-vhdx prismcc new-builtin test-ttf test-mouse test-first-boot test-console-buffer test-gui-icon test-gui-cells test-pty test-terminal-session test-terminal-emulator test-filesystem-service clean mac-build-image mac-build mac-run-build
 .DELETE_ON_ERROR:
 
 ifeq ($(HOST_OS),Darwin)
@@ -241,6 +241,7 @@ $(BUILD)/process.o $(BUILD)/filesystem_service.o: src/filesystem/volume_context.
 	src/filesystem/fat32/fat32.h src/filesystem/partition_manager.h
 $(BUILD)/gui_desktop.o $(BUILD)/gui_cells.o: src/apps/gui_protocol.h src/apps/gui_cells.h
 $(BUILD)/app_manager.o $(BUILD)/terminal_session_service.o: src/apps/app_format.h
+$(BUILD)/desktop_install.o: src/apps/app_loader.h src/apps/app_format.h
 
 $(BUILD)/gui_sdk.o: src/apps/gui_user/sdk.c src/apps/gui_user/sdk.h src/apps/gui_protocol.h | $(BUILD)
 	gcc $(CPPFLAGS) $(CFLAGS) -fno-asynchronous-unwind-tables -c $< -o $@
@@ -300,6 +301,12 @@ $(BUILD)/mouse_queue_test: tests/mouse_queue_test.c src/input/mouse_queue.c src/
 
 test-mouse: $(BUILD)/mouse_queue_test
 	$(BUILD)/mouse_queue_test
+
+$(BUILD)/partition_manager_first_boot_test: tests/partition_manager_first_boot_test.c src/filesystem/partition_manager.c src/filesystem/partition_manager.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Isrc tests/partition_manager_first_boot_test.c src/filesystem/partition_manager.c -Wl,--gc-sections -o $@
+
+test-first-boot: $(BUILD)/partition_manager_first_boot_test
+	$(BUILD)/partition_manager_first_boot_test
 
 $(BUILD)/console_buffer_test: tests/console_buffer_test.c src/display/console.c src/display/console.h | $(BUILD)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/console_buffer_test.c src/display/console.c -o $@

@@ -88,13 +88,22 @@ changes the currently mounted FAT32 volume label. Switching drives resets the
 shell working directory to `/`; use
 `cd` to navigate that drive's filesystem.
 
-Disk discovery is non-destructive: boot no longer formats an unrecognized or
-blank drive. Prepare a FAT32 partition before booting PrismOS, and back up data
-before testing on physical hardware. This initial implementation supports MBR
+Disk discovery is non-destructive until you explicitly approve first-boot
+setup. Back up data before testing on physical hardware. This initial
+implementation supports MBR
 and ATA LBA28 addressing; GPT, extended/logical partitions, SATA/AHCI, and
 drives larger than the LBA28 addressable range are not yet supported. The QEMU
 test image is created as an MBR disk with a FAT32 partition; whole-disk FAT32
 images remain supported for compatibility.
+
+If `/DATA/SETTINGS.DAT` is missing from the first detected disk, startup asks
+whether to run first-boot setup. After the default apps and folders are
+installed, PrismOS writes this marker; later boots skip the prompt. Answering `N`
+continues to the UI without changing the disk. Answering `Y` replaces that
+disk's partition layout with one FAT32 partition and installs the default
+`/APPS`, `/DESKTOP`, `/DATA`, and `/DATA/APPS` content from the boot media.
+This is destructive: existing files on the selected disk will be lost. Other
+detected disks are not changed.
 
 QEMU can use VHDX containers without any VHDX parsing in the kernel: QEMU
 exposes the container as the same emulated IDE disk. `make run` converts the
@@ -217,17 +226,19 @@ and create or delete files and empty folders. Filenames use FAT32 8.3 format;
 file previews show at most 256 bytes, with non-printable bytes shown as dots.
 
 Settings can switch between 800x600 and 1920x1080 immediately on QEMU's standard
-VGA device when its framebuffer and video memory support those modes. Other
-graphics devices retain their bootloader-selected mode and report that live
-switching is unavailable. Resolution changes last until reboot; the desktop
-background choice lasts until the desktop is closed. Neither is saved to disk.
+VGA device and VirtualBox's VBE-compatible graphics adapter when the framebuffer
+and video memory support those modes. Other graphics devices retain their
+bootloader-selected mode and report that live switching is unavailable.
+Resolution changes last until reboot; the desktop background choice lasts until
+the desktop is closed. Neither is saved to disk.
 
 Desktop applications are native 32-bit user-mode executables loaded from real
 files. On first boot with no `/DESKTOP` directory, the boot media installs
 `TASKMNGR.APP`, `FILEMNGR.APP`, and `SETTINGS.APP` there without replacing
-existing files. Existing disks do not need to be rebuilt. Once `/DESKTOP`
-exists, deleting an app does not reinstall it automatically; copy a package
-from the boot media's `boot/apps` directory or `build/APPS` to restore it.
+valid existing files. Existing disks do not need to be rebuilt; invalid bundled
+packages are repaired from the boot media at startup. Once `/DESKTOP` exists,
+deleting an app does not reinstall it automatically; copy a package from the
+boot media's `boot/apps` directory or `build/APPS` to restore it.
 Task Manager opens an app by its lowercase filename stem, searching `/DESKTOP`
 then `/APPS`, and lists desktop applications rather than kernel activities or
 resident drivers.

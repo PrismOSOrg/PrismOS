@@ -17,12 +17,12 @@
 #include "platform/process.h"
 #include "util/string.h"
 
-#define WINDOW_BACKGROUND 0x1C2532U
-#define WINDOW_HEADER 0x354A60U
-#define WINDOW_BORDER 0x7890A5U
-#define COMPONENT_BUTTON 0x40556BU
-#define COMPONENT_INPUT 0x101923U
-#define COMPONENT_ROW 0x263646U
+#define WINDOW_BACKGROUND 0x252525U
+#define WINDOW_HEADER 0x353535U
+#define WINDOW_BORDER 0x4A4A4AU
+#define COMPONENT_BUTTON 0x404040U
+#define COMPONENT_INPUT 0x101010U
+#define COMPONENT_ROW 0x404040U
 #define DESKTOP_TEXT 0xF1F4F7U
 #define BACKGROUND_DARK 0x180A0EU
 #define BACKGROUND_BLUE 0x10243AU
@@ -513,7 +513,7 @@ static void draw_window(const GuiWindow* window) {
     uint32_t client_height = window->height - (WINDOW_HEIGHT - CLIENT_HEIGHT);
     console_fill_rgb_round_rect(x, y, window->width, window->height, 6U, WINDOW_BORDER);
     console_fill_rgb_round_rect(x + 1U, y + 1U, window->width - 2U, window->height - 2U, 5U, WINDOW_BACKGROUND);
-    console_fill_rgb_round_rect(x + 1U, y + 1U, window->width - 2U, 25U, 5U, WINDOW_HEADER);
+    console_fill_rgb_round_rect_custom(x + 1U, y + 1U, window->width - 2U, 25U, 5U, WINDOW_HEADER, true, true, false, false);
     draw_text(window->name, x + 10U, y + 4U, 16U, DESKTOP_TEXT);
     console_fill_rgb_round_rect(x + window->width - 26U, y + 3U, 21U, 20U, 4U, 0x9B4D50U);
     draw_text("X", x + window->width - 21U, y + 3U, 16U, DESKTOP_TEXT);

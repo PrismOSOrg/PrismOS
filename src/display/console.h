@@ -3,7 +3,8 @@
 
 #include <stdint.h>
 
-typedef enum {
+typedef enum
+{
     COLOR_BLACK = 0,
     COLOR_BLUE = 1,
     COLOR_GREEN = 2,
@@ -22,7 +23,8 @@ typedef enum {
     COLOR_WHITE = 15,
 } VGA_Color;
 
-typedef struct {
+typedef struct
+{
     uint64_t address;
     uint32_t width;
     uint32_t height;
@@ -36,15 +38,15 @@ typedef struct {
     uint8_t blue_mask_size;
 } FramebufferInfo;
 
-void console_init(const FramebufferInfo* framebuffer);
-void console_get_framebuffer(FramebufferInfo* framebuffer);
-int console_resize_buffered(const FramebufferInfo* framebuffer);
+void console_init(const FramebufferInfo *framebuffer);
+void console_get_framebuffer(FramebufferInfo *framebuffer);
+int console_resize_buffered(const FramebufferInfo *framebuffer);
 
 void console_clear(void);
 void console_clear_row(int row);
 void console_write_char(char c);
-void console_write(const char* str);
-void console_writeln(const char* str);
+void console_write(const char *str);
+void console_writeln(const char *str);
 void console_write_uint(unsigned int value);
 void console_set_fg_color(VGA_Color color);
 void console_set_bg_color(VGA_Color color);
@@ -58,7 +60,10 @@ void console_invert_pixel(uint32_t x, uint32_t y);
 void console_fill_rgb_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t rgb);
 /* Rounded corners use a radius of at most 32 pixels. */
 void console_fill_rgb_round_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-    uint32_t radius, uint32_t rgb);
+                                 uint32_t radius, uint32_t rgb);
+void console_fill_rgb_round_rect_custom(uint32_t x, uint32_t y,
+                                        uint32_t width, uint32_t height, uint32_t radius, uint32_t rgb,
+                                        bool top_left, bool top_right, bool bottom_left, bool bottom_right);
 void console_set_rgb_clip(uint32_t x, uint32_t y, uint32_t width, uint32_t height);
 void console_reset_rgb_clip(void);
 /* Route drawing to an off-screen buffer until console_end_buffering(). */

@@ -57,6 +57,55 @@ static void kernel_halt(void) {
     }
 }
 
+static int first_boot_prompt(void) {
+    blockdev_drive_info_t drive_info;
+    uint32_t drive = blockdev_current_drive();
+
+    if (blockdev_get_drive_info(drive, &drive_info) != 0) {
+        ERROR_LOG("could not identify the first-boot target disk");
+        return -1;
+    }
+
+    console_set_color(COLOR_WHITE, COLOR_BLUE);
+    console_clear();
+    console_writeln("PrismOS first-boot setup");
+    console_write("Target: drive ");
+    console_write_uint(drive);
+    console_write(" (");
+    console_write_uint(drive_info.sector_count / 2048U);
+    console_writeln(" MiB)");
+    console_writeln("The disk is missing PrismOS folders or applications.");
+    console_writeln("Y will erase its partition layout and format one FAT32 partition.");
+    console_writeln("Existing files on this disk will be lost.");
+    console_writeln("Type Y to set up, or N to continue without changing the disk:");
+
+    for (;;) {
+        KeyEvent event = keyboard_read_event();
+        if (event.type != KEY_EVENT_CHARACTER) continue;
+        if (event.character == 'y' || event.character == 'Y') {
+            console_set_color(COLOR_WHITE, COLOR_BLACK);
+            console_clear();
+            return 1;
+        }
+        if (event.character == 'n' || event.character == 'N') {
+            console_set_color(COLOR_WHITE, COLOR_BLACK);
+            console_clear();
+            return 0;
+        }
+    }
+}
+
+static void first_boot_setup_failed(void) {
+    ERROR_LOG("first-boot disk setup failed; disk may be partially formatted");
+    console_set_color(COLOR_LIGHT_RED, COLOR_BLACK);
+    console_clear();
+    console_writeln("First-boot setup failed.");
+    console_writeln("The disk may be partially formatted; check storage and reboot.");
+    console_writeln("Press any key to continue to the UI.");
+    (void)keyboard_read_event();
+    console_set_color(COLOR_WHITE, COLOR_BLACK);
+}
+
 static const struct multiboot_tag* multiboot2_next_tag(const struct multiboot_tag* tag) {
     uintptr_t next = (uintptr_t)tag + ((tag->size + 7U) & ~7U);
     return (const struct multiboot_tag*)next;
@@ -72,6 +121,7 @@ void main(void) {
     const uint32_t font_size = (uint32_t)(font_end - font_start);
     FramebufferInfo framebuffer = {0};
     int framebuffer_found = 0;
+    int filesystem_ready = 0;
 
     if (magic != MULTIBOOT2_BOOTLOADER_MAGIC) {
         ERROR_LOG("invalid multiboot magic");
@@ -183,13 +233,31 @@ void main(void) {
     if (blockdev_init_disk() != 0) {
         ERROR_LOG("storage init failed");
         console_writeln("Storage initialization failed");
-    } else if (partition_manager_init() != 0) {
-        ERROR_LOG("partition scan failed");
-        console_writeln("No supported FAT32 partition found");
-    } else if (vfs_init() != 0) {
-        ERROR_LOG("filesystem init failed");
-        console_writeln("Filesystem initialization failed");
     } else {
+        int partition_result = partition_manager_init();
+        int filesystem_result = partition_result == 0 ? vfs_init() : -1;
+        int setup_marker = filesystem_result == 0 ? desktop_install_has_setup_marker() : 0;
+
+        if (setup_marker) {
+            filesystem_ready = 1;
+        } else {
+            int answer;
+            answer = first_boot_prompt();
+            if (answer > 0) {
+                vfs_unmount();
+                if (partition_manager_format_default_disk() == 0 && vfs_init() == 0) {
+                    filesystem_ready = 1;
+                    DEBUG_LOG("first-boot disk setup completed");
+                } else {
+                    first_boot_setup_failed();
+                }
+            } else if (answer == 0) {
+                DEBUG_LOG("first-boot disk setup skipped by user");
+            }
+        }
+    }
+
+    if (filesystem_ready) {
         DEBUG_LOG("filesystem mounted");
         if (app_manager_init() != 0) {
             ERROR_LOG("app manager init failed");

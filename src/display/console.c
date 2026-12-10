@@ -704,7 +704,6 @@ void console_fill_rgb_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t heig
 
 void console_fill_rgb_round_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
     uint32_t radius, uint32_t rgb) {
-        radius = 0;
     if (!console.ready || x >= console.framebuffer.width || y >= console.framebuffer.height
         || width == 0U || height == 0U) return;
     if (width > 0xFFFFFFFFU - x) width = 0xFFFFFFFFU - x;
@@ -737,6 +736,75 @@ void console_fill_rgb_round_rect(uint32_t x, uint32_t y, uint32_t width, uint32_
             console_blend_rgb_pixel(x + width - 1U - col, y + height - 1U - row, rgb, alpha);
         }
     }
+}
+
+void console_fill_rgb_round_rect_custom(uint32_t x, uint32_t y,
+    uint32_t width, uint32_t height, uint32_t radius, uint32_t rgb,
+    bool top_left, bool top_right, bool bottom_left, bool bottom_right) {
+
+    if (!console.ready || x >= console.framebuffer.width ||
+        y >= console.framebuffer.height ||
+        width == 0U || height == 0U) return;
+
+    if (width > 0xFFFFFFFFU - x) width = 0xFFFFFFFFU - x;
+    if (height > 0xFFFFFFFFU - y) height = 0xFFFFFFFFU - y;
+
+    if (radius > 32U) radius = 32U;
+    if (radius > width / 2U) radius = width / 2U;
+    if (radius > height / 2U) radius = height / 2U;
+
+    if (radius == 0U || (!top_left && !top_right && !bottom_left && !bottom_right)) {
+        console_fill_rgb_rect(x, y, width, height, rgb);
+        return;
+    }
+
+    console_fill_rgb_rect(x + radius, y, width - 2U * radius, height, rgb);
+    console_fill_rgb_rect(x, y + radius, radius, height - 2U * radius, rgb);
+    console_fill_rgb_rect(x + width - radius, y + radius, radius, height - 2U * radius, rgb);
+
+    for (uint32_t row = 0U; row < radius; row++) {
+        for (uint32_t col = 0U; col < radius; col++) {
+            uint32_t coverage = 0U;
+            int32_t center = (int32_t)radius * 8;
+
+            for (int32_t sy = 1; sy <= 7; sy += 2) {
+                for (int32_t sx = 1; sx <= 7; sx += 2) {
+                    int32_t dx = center - ((int32_t)col * 8 + sx);
+                    int32_t dy = center - ((int32_t)row * 8 + sy);
+
+                    if (dx * dx + dy * dy <= center * center)
+                        coverage++;
+                }
+            }
+
+            uint8_t alpha = (uint8_t)((coverage * 255U + 8U) / 16U);
+
+            if (top_left)
+                console_blend_rgb_pixel(x + col, y + row, rgb, alpha);
+
+            if (top_right)
+                console_blend_rgb_pixel(x + width - 1U - col, y + row, rgb, alpha);
+
+            if (bottom_left)
+                console_blend_rgb_pixel(x + col, y + height - 1U - row, rgb, alpha);
+
+            if (bottom_right)
+                console_blend_rgb_pixel(x + width - 1U - col,
+                    y + height - 1U - row, rgb, alpha);
+        }
+    }
+
+    if (!top_left)
+        console_fill_rgb_rect(x, y, radius, radius, rgb);
+
+    if (!top_right)
+        console_fill_rgb_rect(x + width - radius, y, radius, radius, rgb);
+
+    if (!bottom_left)
+        console_fill_rgb_rect(x, y + height - radius, radius, radius, rgb);
+
+    if (!bottom_right)
+        console_fill_rgb_rect(x + width - radius, y + height - radius, radius, radius, rgb);
 }
 
 void console_set_rgb_clip(uint32_t x, uint32_t y, uint32_t width, uint32_t height) {

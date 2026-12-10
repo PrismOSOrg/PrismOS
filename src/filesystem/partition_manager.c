@@ -41,6 +41,13 @@ static uint32_t read_u32le(const uint8_t* data) {
         ((uint32_t)data[3] << 24);
 }
 
+static void write_u32le(uint8_t* data, uint32_t value) {
+    data[0] = (uint8_t)value;
+    data[1] = (uint8_t)(value >> 8);
+    data[2] = (uint8_t)(value >> 16);
+    data[3] = (uint8_t)(value >> 24);
+}
+
 static int is_fat32_type(uint8_t type) {
     return type == MBR_TYPE_FAT32 || type == MBR_TYPE_FAT32_LBA;
 }
@@ -184,6 +191,32 @@ int partition_manager_init(void) {
 
     (void)blockdev_set_partition(0, drive_sectors);
     return -1;
+}
+
+int partition_manager_format_default_disk(void) {
+    const uint32_t first_sector = 2048U;
+    uint8_t mbr[BLOCKDEV_SECTOR_SIZE] = {0};
+    uint32_t drive_sectors = blockdev_device_sector_count();
+    uint32_t partition_sectors;
+    uint8_t* entry = &mbr[MBR_PARTITION_TABLE_OFFSET];
+
+    if (drive_sectors <= first_sector + 36U) return -1;
+    partition_sectors = drive_sectors - first_sector;
+    entry[0] = 0x80U;
+    entry[4] = MBR_TYPE_FAT32_LBA;
+    write_u32le(&entry[8], first_sector);
+    write_u32le(&entry[12], partition_sectors);
+    mbr[MBR_SIGNATURE_OFFSET] = MBR_SIGNATURE_0;
+    mbr[MBR_SIGNATURE_OFFSET + 1U] = MBR_SIGNATURE_1;
+
+    if (blockdev_set_partition(0U, drive_sectors) != 0
+        || blockdev_write_sector(0U, mbr) != 0
+        || blockdev_set_partition(first_sector, partition_sectors) != 0
+        || fat32_format_volume("PRISMOS", first_sector) != FAT32_RESIZE_OK
+        || partition_manager_init() != 0) {
+        return -1;
+    }
+    return 0;
 }
 
 uint32_t partition_manager_count(void) {

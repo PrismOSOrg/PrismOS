@@ -12,6 +12,11 @@
 #define DISPI_ENABLED 1U
 #define DISPI_GETCAPS 2U
 #define DISPI_LFB 0x40U
+#define DISPI_VIDEO_MEMORY 10U
+#define DISPI_CONFIG 12U
+#define DISPI_CONFIG_SUPPORT 0x1000U
+#define DISPI_CONFIG_VRAM_SIZE 0x0001U
+#define DISPI_VBOX_VIDEO_ID 0xBE00U
 
 static uint16_t read_register(uint16_t index) {
     outw(DISPI_INDEX, index);
@@ -25,18 +30,41 @@ static void write_register(uint16_t index, uint16_t value) {
 
 typedef struct {
     uint64_t address;
-    int found;
+    int found, is_vbox;
 } DisplayProbe;
 
 static int find_vga(const pci_device_t* device, void* context) {
     DisplayProbe* probe = context;
     uint64_t base;
     int is_io;
-    if (device->vendor_id != 0x1234U || device->device_id != 0x1111U
-        || pci_read_bar(device, 0U, &base, &is_io) != 0 || is_io
-        || base != probe->address) return 0;
-    probe->found = 1;
-    return 1;
+    int supported_adapter = (device->vendor_id == 0x1234U && device->device_id == 0x1111U)
+        || (device->vendor_id == 0x80EEU && device->device_id == 0xBEEFU);
+    if (!supported_adapter || device->class_code != 0x03U || device->subclass != 0x00U) return 0;
+    for (uint8_t bar = 0U; bar < 6U; bar++) {
+        if (pci_read_bar(device, bar, &base, &is_io) == 0 && !is_io && base == probe->address) {
+            probe->found = 1;
+            probe->is_vbox = device->vendor_id == 0x80EEU;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint32_t video_memory_size_bytes(int is_vbox) {
+    uint16_t old_config;
+    uint32_t size;
+    if (!is_vbox) return (uint32_t)read_register(DISPI_VIDEO_MEMORY) * 65536U;
+
+    old_config = read_register(DISPI_CONFIG);
+    write_register(DISPI_CONFIG, DISPI_CONFIG_SUPPORT | DISPI_CONFIG_VRAM_SIZE);
+    if (inl(DISPI_DATA) == 0U) {
+        write_register(DISPI_CONFIG, old_config);
+        return 0U;
+    }
+    write_register(DISPI_CONFIG, DISPI_CONFIG_VRAM_SIZE);
+    size = inl(DISPI_DATA);
+    write_register(DISPI_CONFIG, old_config);
+    return size;
 }
 
 int bochs_display_available(void) {
@@ -55,6 +83,7 @@ int bochs_display_available(void) {
     }
     probe.address = framebuffer.address;
     probe.found = 0;
+    probe.is_vbox = 0;
     (void)pci_scan(find_vga, &probe);
     if (!probe.found) {
         DEBUG_LOG("bochs display: matching PCI framebuffer not found");
@@ -73,11 +102,17 @@ int bochs_display_available(void) {
 
 int bochs_display_set_mode(uint32_t width, uint32_t height) {
     FramebufferInfo framebuffer;
+    DisplayProbe probe;
     uint16_t old[10], maximum_width, maximum_height;
     uint32_t start, size;
     if ((width != 800U || height != 600U) && (width != 1920U || height != 1080U)) return -1;
     if (!bochs_display_available()) return -1;
     console_get_framebuffer(&framebuffer);
+    probe.address = framebuffer.address;
+    probe.found = 0;
+    probe.is_vbox = 0;
+    (void)pci_scan(find_vga, &probe);
+    if (!probe.found) return -1;
     for (uint16_t i = 1U; i <= 9U; i++) old[i] = read_register(i);
     write_register(DISPI_ENABLE, old[DISPI_ENABLE] | DISPI_GETCAPS);
     maximum_width = read_register(1U);
@@ -85,7 +120,7 @@ int bochs_display_set_mode(uint32_t width, uint32_t height) {
     write_register(DISPI_ENABLE, old[DISPI_ENABLE]);
     size = width * height * 4U;
     if (width > maximum_width || height > maximum_height
-        || (uint32_t)read_register(10U) * 65536U < size
+        || video_memory_size_bytes(probe.is_vbox) < size
         || framebuffer.address + size > 0xFFFFF000ULL) return -1;
     start = (uint32_t)framebuffer.address;
     for (uint32_t offset = 0U; offset < size; offset += 4096U) {
