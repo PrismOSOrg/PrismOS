@@ -9,20 +9,96 @@ typedef struct {
     BmpImage image;
     GuiBitmapUpdate update;
     uint32_t width, height, row, cached_offset, cached_size;
+    uint32_t pan_x, pan_y, zoom_percent, scale_num, scale_den;
     int input_active, loading, visible;
 } Viewer;
+
+static void append_text(char* destination, uint32_t capacity, const char* text) {
+    uint32_t length = 0U;
+    while (length + 1U < capacity && destination[length] != '\0') length++;
+    while (length + 1U < capacity && *text != '\0') destination[length++] = *text++;
+    destination[length] = '\0';
+}
+
+static void append_number(char* destination, uint32_t capacity, uint32_t value) {
+    char digits[10];
+    uint32_t count = 0U;
+    do {
+        digits[count++] = (char)('0' + value % 10U);
+        value /= 10U;
+    } while (value != 0U && count < sizeof(digits));
+    while (count > 0U) {
+        char character[2] = {digits[--count], '\0'};
+        append_text(destination, capacity, character);
+    }
+}
+
+static void update_status(Viewer* viewer) {
+    gui_clear(viewer->message, sizeof(viewer->message));
+    append_number(viewer->message, sizeof(viewer->message), viewer->image.width);
+    append_text(viewer->message, sizeof(viewer->message), "x");
+    append_number(viewer->message, sizeof(viewer->message), viewer->image.height);
+    append_text(viewer->message, sizeof(viewer->message), " ");
+    append_number(viewer->message, sizeof(viewer->message), viewer->image.bits_per_pixel);
+    append_text(viewer->message, sizeof(viewer->message), "bpp | ");
+    if (viewer->zoom_percent == 0U) append_text(viewer->message, sizeof(viewer->message), "Fit");
+    else {
+        append_number(viewer->message, sizeof(viewer->message), viewer->zoom_percent);
+        append_text(viewer->message, sizeof(viewer->message), "%");
+    }
+    append_text(viewer->message, sizeof(viewer->message), " | Arrows pan");
+}
 
 static void present(Viewer* viewer) {
     GuiScene scene;
     gui_clear(&scene, sizeof(scene));
-    gui_component(&scene, GUI_COMPONENT_INPUT, 1U, 4, 3, 425, 28, viewer->path);
-    gui_component(&scene, GUI_COMPONENT_BUTTON, 2U, 435, 3, 80, 28, "Open");
+    gui_component(&scene, GUI_COMPONENT_INPUT, 1U, 4, 3, 292, 28, viewer->path);
+    gui_component(&scene, GUI_COMPONENT_BUTTON, 2U, 301, 3, 54, 28, "Open");
+    gui_component(&scene, GUI_COMPONENT_BUTTON, 3U, 359, 3, 43, 28, "Fit");
+    gui_component(&scene, GUI_COMPONENT_BUTTON, 4U, 406, 3, 43, 28, "1:1");
+    gui_component(&scene, GUI_COMPONENT_BUTTON, 5U, 453, 3, 29, 28, "-");
+    gui_component(&scene, GUI_COMPONENT_BUTTON, 6U, 486, 3, 29, 28, "+");
     if (viewer->visible)
         gui_component(&scene, GUI_COMPONENT_BITMAP, 0U, 4, 36,
             (uint16_t)viewer->width, (uint16_t)viewer->height, "");
     gui_component(&scene, GUI_COMPONENT_LABEL, 0U, 4, 338, 510, 20, viewer->message);
     if (gui_call(GUI_SERVICE_PRESENT, &scene, 0U) != 0)
         gui_copy(viewer->message, "Could not present viewer.", sizeof(viewer->message));
+}
+
+static uint32_t ceil_div(uint32_t value, uint32_t divisor) {
+    return value / divisor + (value % divisor != 0U);
+}
+
+static void prepare_render(Viewer* viewer) {
+    uint32_t scaled_width, scaled_height, visible_width, visible_height;
+    if (viewer->zoom_percent == 0U) {
+        if (viewer->image.width * GUI_BITMAP_HEIGHT > viewer->image.height * GUI_BITMAP_WIDTH) {
+            viewer->scale_num = GUI_BITMAP_WIDTH;
+            viewer->scale_den = viewer->image.width;
+        } else {
+            viewer->scale_num = GUI_BITMAP_HEIGHT;
+            viewer->scale_den = viewer->image.height;
+        }
+    } else {
+        viewer->scale_num = viewer->zoom_percent;
+        viewer->scale_den = 100U;
+    }
+    scaled_width = ceil_div(viewer->image.width * viewer->scale_num, viewer->scale_den);
+    scaled_height = ceil_div(viewer->image.height * viewer->scale_num, viewer->scale_den);
+    viewer->width = scaled_width < GUI_BITMAP_WIDTH ? scaled_width : GUI_BITMAP_WIDTH;
+    viewer->height = scaled_height < GUI_BITMAP_HEIGHT ? scaled_height : GUI_BITMAP_HEIGHT;
+    if (viewer->width == 0U) viewer->width = 1U;
+    if (viewer->height == 0U) viewer->height = 1U;
+    visible_width = ceil_div(viewer->width * viewer->scale_den, viewer->scale_num);
+    visible_height = ceil_div(viewer->height * viewer->scale_den, viewer->scale_num);
+    if (viewer->pan_x + visible_width > viewer->image.width)
+        viewer->pan_x = viewer->image.width > visible_width ? viewer->image.width - visible_width : 0U;
+    if (viewer->pan_y + visible_height > viewer->image.height)
+        viewer->pan_y = viewer->image.height > visible_height ? viewer->image.height - visible_height : 0U;
+    viewer->row = 0U;
+    viewer->visible = viewer->loading = 1;
+    update_status(viewer);
 }
 
 static int read_at(Viewer* viewer, uint32_t offset, uint8_t* result) {
@@ -43,6 +119,7 @@ static void open_image(Viewer* viewer) {
     gui_copy(viewer->file.path, viewer->path, sizeof(viewer->file.path));
     viewer->loading = viewer->visible = 0;
     viewer->cached_size = 0U;
+    viewer->pan_x = viewer->pan_y = viewer->zoom_percent = 0U;
     if (viewer->path[0] != '/' || gui_call(GUI_SERVICE_READ_SEGMENT, &viewer->file, 0U) != 0) {
         gui_copy(viewer->message, "Cannot read bitmap file.", sizeof(viewer->message));
         return;
@@ -53,22 +130,11 @@ static void open_image(Viewer* viewer) {
     }
     viewer->cached_offset = 0U;
     viewer->cached_size = viewer->file.size;
-    if (viewer->image.width * GUI_BITMAP_HEIGHT <= viewer->image.height * GUI_BITMAP_WIDTH) {
-        viewer->height = GUI_BITMAP_HEIGHT;
-        viewer->width = viewer->image.width * GUI_BITMAP_HEIGHT / viewer->image.height;
-    } else {
-        viewer->width = GUI_BITMAP_WIDTH;
-        viewer->height = viewer->image.height * GUI_BITMAP_WIDTH / viewer->image.width;
-    }
-    if (viewer->width == 0U) viewer->width = 1U;
-    if (viewer->height == 0U) viewer->height = 1U;
-    viewer->row = 0U;
-    viewer->visible = viewer->loading = 1;
-    gui_copy(viewer->message, "Loading bitmap...", sizeof(viewer->message));
+    prepare_render(viewer);
 }
 
 static void load_row(Viewer* viewer) {
-    uint32_t source_y = viewer->row * viewer->image.height / viewer->height;
+    uint32_t source_y = viewer->pan_y + viewer->row * viewer->scale_den / viewer->scale_num;
     uint32_t row_offset = bmp_row_offset(&viewer->image, source_y);
     viewer->update.row = viewer->row;
     for (uint32_t column = 0U; column < viewer->width;) {
@@ -77,10 +143,10 @@ static void load_row(Viewer* viewer) {
         viewer->update.column = column;
         viewer->update.count = count;
         for (uint32_t i = 0U; i < count; i++) {
-            uint32_t source_x = (column + i) * viewer->image.width / viewer->width;
-            uint32_t offset = row_offset + source_x * viewer->image.bytes_per_pixel;
-            uint8_t pixel[3];
-            for (uint32_t j = 0U; j < 3U; j++) {
+            uint32_t source_x = viewer->pan_x + (column + i) * viewer->scale_den / viewer->scale_num;
+            uint32_t offset = row_offset + bmp_pixel_offset(&viewer->image, source_x);
+            uint8_t pixel[4] = {0U, 0U, 0U, 0U};
+            for (uint32_t j = 0U; j < viewer->image.bytes_per_pixel; j++) {
                 if (read_at(viewer, offset + j, &pixel[j]) != 0) {
                     viewer->loading = viewer->visible = 0;
                     gui_copy(viewer->message, "Bitmap read failed.", sizeof(viewer->message));
@@ -88,7 +154,7 @@ static void load_row(Viewer* viewer) {
                     return;
                 }
             }
-            viewer->update.pixels[i] = bmp_rgb(pixel);
+            viewer->update.pixels[i] = bmp_rgb(&viewer->image, pixel, source_x);
         }
         if (gui_call(GUI_SERVICE_BITMAP, &viewer->update, 0U) != 0) {
             viewer->loading = viewer->visible = 0;
@@ -100,9 +166,32 @@ static void load_row(Viewer* viewer) {
     }
     if (++viewer->row == viewer->height) {
         viewer->loading = 0;
-        gui_copy(viewer->message, "Bitmap loaded.", sizeof(viewer->message));
+        update_status(viewer);
         present(viewer);
     }
+}
+
+static void set_zoom(Viewer* viewer, uint32_t zoom_percent) {
+    viewer->zoom_percent = zoom_percent;
+    viewer->pan_x = viewer->pan_y = 0U;
+    prepare_render(viewer);
+}
+
+static void change_zoom(Viewer* viewer, int increase) {
+    uint32_t zoom = viewer->zoom_percent;
+    if (increase) zoom = zoom == 0U ? 100U : zoom < 1600U ? zoom * 2U : 1600U;
+    else zoom = zoom == 0U ? 50U : zoom > 25U ? zoom / 2U : 25U;
+    set_zoom(viewer, zoom);
+}
+
+static void pan(Viewer* viewer, int32_t dx, int32_t dy) {
+    uint32_t step = viewer->scale_den * 16U / viewer->scale_num;
+    if (step == 0U) step = 1U;
+    if (dx < 0) viewer->pan_x = viewer->pan_x > step ? viewer->pan_x - step : 0U;
+    else if (dx > 0) viewer->pan_x += step;
+    if (dy < 0) viewer->pan_y = viewer->pan_y > step ? viewer->pan_y - step : 0U;
+    else if (dy > 0) viewer->pan_y += step;
+    prepare_render(viewer);
 }
 
 __attribute__((section(".entry"), noreturn))
@@ -127,6 +216,14 @@ void _start(void) {
                     && event.key_type == KEY_EVENT_ENTER)) {
                 viewer->input_active = 0;
                 open_image(viewer);
+            } else if (event.type == GUI_EVENT_CLICK && event.id == 3U && viewer->visible) {
+                set_zoom(viewer, 0U);
+            } else if (event.type == GUI_EVENT_CLICK && event.id == 4U && viewer->visible) {
+                set_zoom(viewer, 100U);
+            } else if (event.type == GUI_EVENT_CLICK && event.id == 5U && viewer->visible) {
+                change_zoom(viewer, 0);
+            } else if (event.type == GUI_EVENT_CLICK && event.id == 6U && viewer->visible) {
+                change_zoom(viewer, 1);
             } else if (event.type == GUI_EVENT_KEY && viewer->input_active) {
                 uint32_t length = 0U;
                 while (viewer->path[length] != '\0') length++;
@@ -137,6 +234,11 @@ void _start(void) {
                     viewer->path[length] = event.character;
                     viewer->path[length + 1U] = '\0';
                 }
+            } else if (event.type == GUI_EVENT_KEY && viewer->visible) {
+                if (event.key_type == KEY_EVENT_LEFT) pan(viewer, -1, 0);
+                else if (event.key_type == KEY_EVENT_RIGHT) pan(viewer, 1, 0);
+                else if (event.key_type == KEY_EVENT_UP) pan(viewer, 0, -1);
+                else if (event.key_type == KEY_EVENT_DOWN) pan(viewer, 0, 1);
             }
             present(viewer);
         }

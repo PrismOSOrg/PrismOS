@@ -12,6 +12,8 @@ ISO_DIR=$(BUILD)/isodir
 DISK_MOUNT_POINT ?= $(BUILD)/disk-mnt
 
 HOST_OS := $(shell uname -s)
+MOUSE_QEMU_AXES_INVERTED ?= $(if $(filter Darwin,$(HOST_OS)),0,1)
+CPPFLAGS += -DMOUSE_QEMU_AXES_INVERTED=$(MOUSE_QEMU_AXES_INVERTED)
 QEMU ?= $(shell if command -v qemu-system-x86_64 >/dev/null 2>&1; then echo qemu-system-x86_64; else echo qemu-system-i386; fi)
 QEMU_DISK_IMAGE ?= $(BUILD)/disk.img
 QEMU_DISK_FORMAT ?= raw
@@ -43,10 +45,10 @@ mac-build-image:
 	docker build --platform linux/amd64 -f tools/Dockerfile.build -t $(MAC_BUILD_IMAGE) tools
 
 mac-build: mac-build-image
-	$(MAC_DOCKER_RUN) make os.iso
+	$(MAC_DOCKER_RUN) make MOUSE_QEMU_AXES_INVERTED=$(MOUSE_QEMU_AXES_INVERTED) os.iso
 
 mac-run-build: mac-build-image
-	$(MAC_DOCKER_RUN) make os.iso $(BUILD)/disk.vhdx
+	$(MAC_DOCKER_RUN) make MOUSE_QEMU_AXES_INVERTED=$(MOUSE_QEMU_AXES_INVERTED) os.iso $(BUILD)/disk.vhdx
 
 RUN_BUILD_TARGETS = check-disk-unmounted mac-run-build
 else

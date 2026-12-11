@@ -240,7 +240,7 @@ static int open_app_id(const char* id) {
 static int open_bitmap(const char* path) {
     int directory;
     if (!is_bmp_name(path) || vfs_path_is_dir(path, &directory) != 0 || directory) return -1;
-    return open_app_path("/APPS/BMPVIEW.APP", path);
+    return open_app_path("/DESKTOP/BMPVIEW.APP", path);
 }
 static int close_window(uint32_t pid) {
     GuiWindow* window = find_window(pid);
@@ -297,7 +297,7 @@ static uint32_t read_u32le(const uint8_t* bytes) {
 static void read_item_icon(DesktopItem* item) {
     char path[23] = "/DESKTOP/";
     uint8_t header[PRISM_APP_HEADER_SIZE];
-    uint8_t icon_header[BMP_HEADER_SIZE], row[1024U];
+    uint8_t icon_header[BMP_READ_HEADER_SIZE], row[1024U];
     BmpImage image;
     uint32_t count, total, offset;
     if (item->directory) return;
@@ -318,11 +318,12 @@ static void read_item_icon(DesktopItem* item) {
         if (bmp_parse(icon_header, count, total - offset, &image) != 0 || image.width > 256U) return;
         for (uint32_t y = 0U; y < 16U; y++) {
             uint32_t source_y = y * image.height / 16U;
-            uint32_t size = image.width * image.bytes_per_pixel;
+            uint32_t size = image.stride;
             if (vfs_read_file_segment(path, offset + bmp_row_offset(&image, source_y),
                     (char*)row, size, &count, &total) != 0 || count != size) return;
             for (uint32_t x = 0U; x < 16U; x++)
-                item->icon[y * 16U + x] = bmp_rgb(row + (x * image.width / 16U) * image.bytes_per_pixel);
+                item->icon[y * 16U + x] = bmp_rgb(&image,
+                    row + bmp_pixel_offset(&image, x * image.width / 16U), x * image.width / 16U);
         }
     }
     item->has_icon = 1U;

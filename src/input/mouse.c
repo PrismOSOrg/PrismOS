@@ -3,7 +3,9 @@
 
 #include "interrupts/irq.h"
 #include "platform/io.h"
+#if !defined(MOUSE_QEMU_AXES_INVERTED) || MOUSE_QEMU_AXES_INVERTED
 #include "platform/pci.h"
+#endif
 #include "platform/pic.h"
 
 #define PS2_DATA_PORT 0x60U
@@ -13,6 +15,7 @@
 static MouseQueue mouse_queue;
 static uint8_t mouse_packet[3];
 static uint8_t mouse_packet_index;
+#if !defined(MOUSE_QEMU_AXES_INVERTED) || MOUSE_QEMU_AXES_INVERTED
 static uint8_t qemu_mouse_axes_inverted;
 
 static int find_qemu_vga(const pci_device_t* device, void* context) {
@@ -24,6 +27,7 @@ static int find_qemu_vga(const pci_device_t* device, void* context) {
     }
     return 0;
 }
+#endif
 
 static int ps2_wait_write(void) {
     for (uint32_t i = 0U; i < PS2_TIMEOUT; i++) {
@@ -88,10 +92,12 @@ static void mouse_irq_handler(registers_t* regs) {
             dx = (int32_t)mouse_packet[1] - ((flags & 0x10U) ? 256 : 0);
             dy = (int32_t)mouse_packet[2] - ((flags & 0x20U) ? 256 : 0);
         }
+#if !defined(MOUSE_QEMU_AXES_INVERTED) || MOUSE_QEMU_AXES_INVERTED
         if (qemu_mouse_axes_inverted) {
             dx = -dx;
             dy = -dy;
         }
+#endif
         mouse_queue_push(&mouse_queue, dx, -dy, (uint8_t)(flags & 0x07U));
     }
 }
@@ -101,8 +107,10 @@ int mouse_init(void) {
     uint32_t flags;
 
     __asm__ volatile("pushfl; popl %0; cli" : "=r"(flags) : : "memory");
+#if !defined(MOUSE_QEMU_AXES_INVERTED) || MOUSE_QEMU_AXES_INVERTED
     qemu_mouse_axes_inverted = 0U;
     (void)pci_scan(find_qemu_vga, &qemu_mouse_axes_inverted);
+#endif
     /* Keyboard IRQ is still masked; discard any stale controller output. */
     for (uint32_t i = 0U; i < PS2_TIMEOUT && (inb(PS2_STATUS_PORT) & 1U); i++) {
         (void)inb(PS2_DATA_PORT);

@@ -61,6 +61,9 @@ the build may be slower there. To select a specific host QEMU executable, run
 QEMU starts fullscreen on macOS and scales the guest display to fit the screen
 with interpolation enabled (QEMU 9.0 or newer). Override this with
 `make run QEMU_DISPLAY_FLAGS=` to use a window instead.
+QEMU mouse-axis correction is enabled for Linux and Windows builds and disabled
+for macOS builds. Override it with `MOUSE_QEMU_AXES_INVERTED=1` or `=0` when
+building if your setup needs different behavior.
 The first build needs Docker network access to Docker Hub and Debian's package
 repositories. If Docker reports a DNS or proxy error, configure Docker Desktop's
 network settings and verify Docker Hub access with
@@ -274,14 +277,14 @@ The bundled task manager, file manager, and settings apps embed their respective
 The older shell applications still use their existing built-in mechanism.
 
 Open a `.BMP` file from the desktop or File Manager to launch the bitmap viewer.
-The viewer supports uncompressed 24-bit and 32-bit BMPs, including top-down
-images, up to 8192 by 8192 pixels. It ignores the unused fourth byte of 32-bit
-BI_RGB pixels and scales images to fit its 512-by-288-pixel surface. Compressed,
-indexed, and bitfield BMPs are not supported. The viewer is installed once as
-`/APPS/BMPVIEW.APP`; existing desktop apps are not overwritten on upgrade.
-Replace existing desktop `.APP` files with the corresponding files in
-`build/APPS` while the disk is not in use to receive the new icons and File
-Manager's BMP opening action.
+The viewer supports 1-, 4-, and 8-bit indexed BMPs, plus uncompressed 16-, 24-,
+and 32-bit BMPs and 16-/32-bit bitfield BMPs, including top-down images, up to
+8192 by 8192 pixels. It scales images to fit its 512-by-288-pixel surface and
+provides fit, 1:1, zoom, and arrow-key panning controls. RLE-compressed images
+are not supported. The viewer is installed as `/DESKTOP/BMPVIEW.APP` and has a
+desktop icon. Existing desktop apps are not overwritten on upgrade; replace
+`/DESKTOP/BMPVIEW.APP` with `build/APPS/BMPVIEW.APP` while the disk is not in use
+to receive viewer updates.
 
 The basic TrueType renderer accepts UTF-8 and Unicode codepoints in format-4
 BMP character maps, and supports simple and XY-positioned composite outlines;
