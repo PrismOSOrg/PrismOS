@@ -286,6 +286,12 @@ desktop icon. Existing desktop apps are not overwritten on upgrade; replace
 `/DESKTOP/BMPVIEW.APP` with `build/APPS/BMPVIEW.APP` while the disk is not in use
 to receive viewer updates.
 
+Open **PRISMIDE.APP** on the desktop to edit and build PrismCC projects. It
+supports tabbed editing, lexical completion, project browsing, APP and PDR
+builds, and running APP projects with text input and output. See the
+[PrismIDE guide](docs/PRISMIDE.md) for the project format, shortcuts and
+limits. The original console IDE remains available.
+
 The basic TrueType renderer accepts UTF-8 and Unicode codepoints in format-4
 BMP character maps, and supports simple and XY-positioned composite outlines;
 unsupported glyphs, supplementary characters, point-matched composites, and

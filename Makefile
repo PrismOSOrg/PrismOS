@@ -23,7 +23,7 @@ QEMU_FLAGS=-boot order=d -cdrom $(BUILD)/os.iso \
 	-drive file=$(QEMU_DISK_IMAGE),format=$(QEMU_DISK_FORMAT),if=ide,index=0,media=disk \
 	-monitor none $(QEMU_DISPLAY_FLAGS)
 
-.PHONY: all run run-serial run-serial-log run-vhdx run-secondary run-net run-net-serial run-ac97 run-piano check-disk-unmounted mount-disk unmount-disk mount-vhdx unmount-vhdx prismcc new-builtin test-ttf test-mouse test-first-boot test-console-buffer test-gui-icon test-gui-cells test-gui-bitmap test-bmp test-pty test-terminal-session test-terminal-emulator test-filesystem-service clean mac-build-image mac-build mac-run-build
+.PHONY: all run run-serial run-serial-log run-vhdx run-secondary run-net run-net-serial run-ac97 run-piano check-disk-unmounted mount-disk unmount-disk mount-vhdx unmount-vhdx prismcc new-builtin test-ttf test-mouse test-first-boot test-console-buffer test-gui-icon test-gui-cells test-gui-bitmap test-bmp test-pty test-terminal-session test-terminal-emulator test-filesystem-service test-prismcc-diagnostic clean mac-build-image mac-build mac-run-build
 .DELETE_ON_ERROR:
 
 ifeq ($(HOST_OS),Darwin)
@@ -144,6 +144,7 @@ $(BUILD)/desktop_install.o \
 $(BUILD)/app_runtime.o \
 $(BUILD)/bytecode_vm.o \
 $(BUILD)/gui_desktop.o \
+$(BUILD)/ide_model.o \
 $(BUILD)/gui_cells.o \
 $(BUILD)/gui_bitmap.o \
 $(BUILD)/gui_icon.o \
@@ -248,6 +249,12 @@ $(BUILD)/blockdev.o $(BUILD)/partition_manager.o $(BUILD)/fat32.o $(BUILD)/vfs.o
 $(BUILD)/process.o $(BUILD)/filesystem_service.o: src/filesystem/volume_context.h src/filesystem/blockdev.h \
 	src/filesystem/fat32/fat32.h src/filesystem/partition_manager.h
 $(BUILD)/gui_desktop.o $(BUILD)/gui_cells.o $(BUILD)/gui_bitmap.o: src/apps/gui_protocol.h src/apps/gui_cells.h src/apps/gui_bitmap.h
+$(BUILD)/gui_desktop.o: src/apps/ide_model.h src/apps/prismcc_runtime.h src/input/keyboard.h
+$(BUILD)/gui_desktop.o $(BUILD)/bytecode_vm.o: src/apps/bytecode_vm.h src/apps/bytecode_preview.h
+$(BUILD)/gui_ide.o: src/apps/bytecode_preview.h
+$(BUILD)/ide_model.o $(BUILD)/gui_ide.o: src/apps/ide_model.h src/apps/gui_protocol.h
+$(BUILD)/prismcc_runtime.o: src/apps/prismcc_runtime.h src/filesystem/vfs.h
+$(BUILD)/keyboard.o: src/input/keyboard.h
 $(BUILD)/gui_desktop.o $(BUILD)/bmp.o: src/apps/bmp.h
 $(BUILD)/app_manager.o $(BUILD)/terminal_session_service.o: src/apps/app_format.h
 $(BUILD)/desktop_install.o: src/apps/app_loader.h src/apps/app_format.h
@@ -288,6 +295,11 @@ $(BUILD)/gui_bmp.o: src/apps/bmp.c src/apps/bmp.h | $(BUILD)
 $(BUILD)/gui_bmp_viewer.elf: $(BUILD)/gui_bmp_viewer.o $(BUILD)/gui_sdk.o $(BUILD)/gui_bmp.o boot/gui_app.ld
 	gcc -m32 -nostdlib -no-pie -Wl,--build-id=none -T boot/gui_app.ld $(BUILD)/gui_bmp_viewer.o $(BUILD)/gui_sdk.o $(BUILD)/gui_bmp.o -o $@
 
+$(BUILD)/gui_ide.o: src/input/keyboard.h src/platform/process_client.h
+
+$(BUILD)/gui_ide.elf: $(BUILD)/gui_ide.o $(BUILD)/gui_sdk.o $(BUILD)/ide_model.o boot/gui_app.ld
+	gcc -m32 -nostdlib -no-pie -Wl,--build-id=none -T boot/gui_app.ld $(BUILD)/gui_ide.o $(BUILD)/gui_sdk.o $(BUILD)/ide_model.o -o $@
+
 $(BUILD)/gui_%.bin: $(BUILD)/gui_%.elf
 	objcopy -O binary $< $@
 
@@ -306,6 +318,12 @@ $(BUILD)/APPS/TERMINAL.APP: $(BUILD)/gui_terminal.bin assets/images/terminal.bmp
 $(BUILD)/APPS/BMPVIEW.APP: $(BUILD)/gui_bmp_viewer.bin assets/images/bmpview.bmp | $(BUILD)/APPS
 	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=open(sys.argv[3],'rb').read(); open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "assets/images/bmpview.bmp"
 
+$(BUILD)/prismide.bmp: tools/prismide_icon.py | $(BUILD)
+	python3 $< "$@"
+
+$(BUILD)/APPS/PRISMIDE.APP: $(BUILD)/gui_ide.bin $(BUILD)/prismide.bmp | $(BUILD)/APPS
+	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=open(sys.argv[3],'rb').read(); open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "$(BUILD)/prismide.bmp"
+
 $(BUILD)/APPS/SHELL.APP: $(BUILD)/terminal_shell.bin | $(BUILD)/APPS
 	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,4,0,len(data),0)+data)" "$<" "$@"
 
@@ -313,6 +331,31 @@ $(BUILD)/ttf_font_test: tests/ttf_font_test.c src/display/ttf_font.c src/display
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/ttf_font_test.c src/display/ttf_font.c -o $@
 
 HOST_CC ?= cc
+$(BUILD)/prismcc_diagnostic_test: tests/prismcc_diagnostic_test.c src/apps/prismcc_runtime.c src/apps/prismcc_runtime.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/prismcc_diagnostic_test.c src/apps/prismcc_runtime.c -o $@
+
+test-prismcc-diagnostic: $(BUILD)/prismcc_diagnostic_test
+	$(BUILD)/prismcc_diagnostic_test
+
+.PHONY: test-ide test-fat32-replace test-bytecode-preview
+$(BUILD)/bytecode_preview_test: tests/bytecode_preview_test.c src/apps/bytecode_vm.c src/apps/bytecode_vm.h src/apps/bytecode_preview.h src/apps/app_format.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Isrc tests/bytecode_preview_test.c src/apps/bytecode_vm.c -Wl,--gc-sections -o $@
+
+test-bytecode-preview: $(BUILD)/bytecode_preview_test
+	$(BUILD)/bytecode_preview_test
+
+$(BUILD)/ide_model_test: tests/ide_model_test.c src/apps/ide_model.c src/apps/ide_model.h src/apps/gui_protocol.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/ide_model_test.c src/apps/ide_model.c -o $@
+
+test-ide: $(BUILD)/ide_model_test
+	$(BUILD)/ide_model_test
+
+$(BUILD)/fat32_replace_test: tests/fat32_replace_test.c src/filesystem/fat32/fat32.c src/filesystem/fat32/fat32.h src/filesystem/blockdev.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/fat32_replace_test.c src/filesystem/fat32/fat32.c -o $@
+
+test-fat32-replace: $(BUILD)/fat32_replace_test
+	$(BUILD)/fat32_replace_test
+
 test-ttf: $(BUILD)/ttf_font_test
 	$(BUILD)/ttf_font_test assets/fonts/Roboto-Regular.ttf
 
@@ -402,7 +445,7 @@ kernel.elf: $(KERNEL_OBJS) boot/linker.ld
 # ISO
 # -------------------------
 GUI_APP_OUTPUTS = $(BUILD)/APPS/TASKMNGR.APP $(BUILD)/APPS/FILEMNGR.APP $(BUILD)/APPS/SETTINGS.APP \
-	$(BUILD)/APPS/TERMINAL.APP $(BUILD)/APPS/SHELL.APP $(BUILD)/APPS/BMPVIEW.APP
+	$(BUILD)/APPS/TERMINAL.APP $(BUILD)/APPS/SHELL.APP $(BUILD)/APPS/BMPVIEW.APP $(BUILD)/APPS/PRISMIDE.APP
 
 os.iso: kernel.elf boot/grub.cfg $(GUI_APP_OUTPUTS)
 	mkdir -p $(ISO_DIR)/boot/grub $(ISO_DIR)/boot/apps

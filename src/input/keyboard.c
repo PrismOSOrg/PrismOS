@@ -138,6 +138,8 @@ static void keyboard_irq_handler(registers_t *regs)
             case 0x47: ev.type = KEY_EVENT_HOME;   break;
             case 0x4F: ev.type = KEY_EVENT_END;    break;
             case 0x53: ev.type = KEY_EVENT_DELETE; break;
+            case 0x49: ev.type = KEY_EVENT_PAGE_UP; break;
+            case 0x51: ev.type = KEY_EVENT_PAGE_DOWN; break;
             default:   return;
         }
         kb_queue_push(ev);

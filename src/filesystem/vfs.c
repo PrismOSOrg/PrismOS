@@ -223,6 +223,14 @@ int vfs_write_file(const char* abs_path, const char* text, uint32_t text_size, i
     return fat32_write_file(abs_path, text, text_size, append);
 }
 
+int vfs_replace_file(const char* abs_path, const char* data, uint32_t size, int overwrite) {
+    return fat32_replace_file(abs_path, data, size, overwrite);
+}
+
+int vfs_rename(const char* abs_path, const char* new_name) {
+    return fat32_rename(abs_path, new_name);
+}
+
 int vfs_get_space(uint32_t* out_total_sectors, uint32_t* out_used_sectors, uint32_t* out_free_sectors) {
     return fat32_get_space(out_total_sectors, out_used_sectors, out_free_sectors);
 }

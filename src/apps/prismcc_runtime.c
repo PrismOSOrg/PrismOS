@@ -16,6 +16,9 @@
 #define PRISMCC_MAX_STRUCT_FIELDS 16U
 #define PRISMCC_MAX_INCLUDE_DEPTH 8U
 #define PRISMCC_MAX_PATH 128U
+#define PRISMCC_MAX_SOURCE_SPANS 256U
+#define PRISMCC_PROJECT_NESTING_MAX 12U
+#define PRISMCC_PROJECT_FILES_MAX 32U
 #define PRISMCC_FLOAT_SCALE 1000
 
 typedef enum {
@@ -134,6 +137,7 @@ typedef struct {
     char text[PRISMCC_MAX_TOKEN_TEXT];
     int32_t number;
     uint32_t line;
+    uint32_t offset;
 } Token;
 
 typedef struct {
@@ -206,6 +210,8 @@ typedef struct {
     uint32_t main_entry;
     uint8_t current_function_return_type;
     uint8_t driver_mode;
+    uint8_t error_has_location;
+    uint8_t bounded, nesting;
     const char* error;
 } PrismCompiler;
 
@@ -216,6 +222,20 @@ static uint8_t output_buffer[PRISM_APP_HEADER_SIZE + BCVM_IMAGE_HEADER_SIZE
     + PRISMCC_MAX_CODE_SIZE + PRISMCC_MAX_DATA_SIZE
     + PRISM_DRIVER_ENTRY_TABLE_SIZE];
 static PrismCompiler compiler;
+
+typedef struct {
+    char path[PRISMCC_MAX_PATH];
+    uint32_t start, end, line, next_line;
+} SourceSpan;
+
+static SourceSpan source_spans[PRISMCC_MAX_SOURCE_SPANS];
+static uint32_t source_span_count;
+
+typedef struct {
+    const char* root;
+    uint32_t files, bytes;
+    int read_error;
+} ProjectInput;
 
 static void set_error(char* out, uint32_t capacity, const char* message) {
     uint32_t i = 0;
@@ -393,6 +413,46 @@ static int append_source_char(char ch, uint32_t* io_output_size, char* out_error
     return append_source_text(&ch, 1U, io_output_size, out_error, out_error_capacity);
 }
 
+static void record_source_span(const char* path, uint32_t line, uint32_t start, uint32_t end) {
+    SourceSpan* span = source_span_count == 0U ? 0 : &source_spans[source_span_count - 1U];
+    uint32_t path_length = 0U;
+    if (start == end) return;
+    while (path_length < PRISMCC_MAX_PATH && path[path_length] != '\0') path_length++;
+    if (path_length == PRISMCC_MAX_PATH) return;
+    if (span == 0 || span->end != start || span->next_line != line
+        || !string_equals(span->path, path)) {
+        if (source_span_count == PRISMCC_MAX_SOURCE_SPANS) return;
+        span = &source_spans[source_span_count++];
+        copy_string(span->path, path, sizeof(span->path));
+        span->start = start;
+        span->line = line;
+    }
+    span->end = end;
+    span->next_line = line;
+    for (uint32_t i = start; i < end; i++)
+        if (source_buffer[i] == '\n') span->next_line++;
+}
+
+static void locate_source(uint32_t offset, uint32_t source_size, PrismCCDiagnostic* diagnostic) {
+    if (diagnostic == 0) return;
+    for (uint32_t i = 0U; i < source_span_count; i++) {
+        const SourceSpan* span = &source_spans[i];
+        if (offset >= span->start && (offset < span->end
+            || (offset == span->end && offset == source_size))) {
+            copy_string(diagnostic->path, span->path, sizeof(diagnostic->path));
+            diagnostic->line = span->line;
+            diagnostic->column = 1U;
+            for (uint32_t pos = span->start; pos < offset; pos++) {
+                if (source_buffer[pos] == '\n') {
+                    diagnostic->line++;
+                    diagnostic->column = 1U;
+                } else diagnostic->column++;
+            }
+            return;
+        }
+    }
+}
+
 static int parse_include_directive(const char* line, uint32_t length, char* out_path, uint32_t out_path_capacity) {
     uint32_t pos = 0;
     char terminator;
@@ -460,9 +520,11 @@ static int preprocess_file_recursive(const char* absolute_path,
     uint32_t depth,
     uint32_t* io_output_size,
     char* out_error,
-    uint32_t out_error_capacity) {
+    uint32_t out_error_capacity,
+    ProjectInput* project) {
     uint32_t file_size = 0;
     uint32_t line_start = 0;
+    uint32_t source_line = 1U;
 
     if (depth >= PRISMCC_MAX_INCLUDE_DEPTH) {
         set_error(out_error, out_error_capacity, "include nesting too deep");
@@ -478,7 +540,33 @@ static int preprocess_file_recursive(const char* absolute_path,
 
     copy_string(include_stack[depth], absolute_path, sizeof(include_stack[depth]));
 
-    if (vfs_read_file(absolute_path, include_file_buffers[depth], sizeof(include_file_buffers[depth]), &file_size) != 0) {
+    if (project != 0 && ++project->files > PRISMCC_PROJECT_FILES_MAX) {
+        set_error(out_error, out_error_capacity, "project include count exceeds 32");
+        return -1;
+    }
+    if (project != 0) {
+        uint32_t total;
+        if (vfs_read_file_segment(absolute_path, 0U, include_file_buffers[depth],
+            PRISMCC_MAX_SOURCE_SIZE, &file_size, &total) != 0) {
+            project->read_error = 1;
+            set_error(out_error, out_error_capacity, depth == 0U
+                ? "cannot read startup source" : "cannot read an included file");
+            return -1;
+        }
+        if (total > PRISMCC_MAX_SOURCE_SIZE - project->bytes || file_size != total) {
+            set_error(out_error, out_error_capacity, "startup and includes exceed 32 KiB");
+            return -1;
+        }
+        project->bytes += total;
+        for (uint32_t i = 0U; i < file_size; i++) {
+            unsigned char c = (unsigned char)include_file_buffers[depth][i];
+            if ((c < 32U && c != '\t' && c != '\n' && c != '\r') || c > 126U) {
+                set_error(out_error, out_error_capacity, "source contains unsupported bytes");
+                return -1;
+            }
+        }
+    } else if (vfs_read_file(absolute_path, include_file_buffers[depth],
+        sizeof(include_file_buffers[depth]), &file_size) != 0) {
         set_error(out_error, out_error_capacity, "failed to read include file");
         return -1;
     }
@@ -501,7 +589,7 @@ static int preprocess_file_recursive(const char* absolute_path,
             char base_dir[PRISMCC_MAX_PATH];
             char resolved_include[PRISMCC_MAX_PATH];
 
-            if (include_path[0] == '/') {
+            if (include_path[0] == '/' && project == 0) {
                 copy_string(resolved_include, include_path, sizeof(resolved_include));
             } else {
                 path_directory(absolute_path, base_dir, sizeof(base_dir));
@@ -511,14 +599,26 @@ static int preprocess_file_recursive(const char* absolute_path,
                 }
             }
 
-            if (preprocess_file_recursive(resolved_include, depth + 1U, io_output_size, out_error, out_error_capacity) != 0) {
+            if (project != 0) {
+                uint32_t i = 0U;
+                while (project->root[i] != '\0' && project->root[i] == resolved_include[i]) i++;
+                if (project->root[i] != '\0' || resolved_include[i] != '/') {
+                    set_error(out_error, out_error_capacity, "include must remain inside the project");
+                    return -1;
+                }
+            }
+            if (preprocess_file_recursive(resolved_include, depth + 1U, io_output_size,
+                out_error, out_error_capacity, project) != 0) {
                 return -1;
             }
 
+            uint32_t start = *io_output_size;
             if (append_source_char('\n', io_output_size, out_error, out_error_capacity) != 0) {
                 return -1;
             }
+            record_source_span(absolute_path, source_line, start, *io_output_size);
         } else if (include_result == 0) {
+            uint32_t start = *io_output_size;
             if (append_source_text(&include_file_buffers[depth][line_start],
                 line_end - line_start,
                 io_output_size,
@@ -532,6 +632,7 @@ static int preprocess_file_recursive(const char* absolute_path,
                     return -1;
                 }
             }
+            record_source_span(absolute_path, source_line, start, *io_output_size);
         } else {
             set_error(out_error, out_error_capacity, "unsupported preprocessor directive");
             return -1;
@@ -542,6 +643,7 @@ static int preprocess_file_recursive(const char* absolute_path,
         }
 
         line_start = line_end + 1U;
+        source_line++;
     }
 
     return 0;
@@ -928,9 +1030,9 @@ static Token lexer_next(Lexer* lexer, const char** out_error) {
     token.type = TOK_EOF;
     token.text[0] = '\0';
     token.number = 0;
-    token.line = lexer->line;
-
     lexer_skip_ws(lexer);
+    token.line = lexer->line;
+    token.offset = lexer->position;
 
     if (lexer->position >= lexer->length) {
         token.type = TOK_EOF;
@@ -1177,6 +1279,7 @@ static void next_token(PrismCompiler* compiler) {
     compiler->lexer.current = lexer_next(&compiler->lexer, &lexer_error);
     if (lexer_error != 0 && compiler->error == 0) {
         compiler->error = lexer_error;
+        compiler->error_has_location = 1U;
     }
 }
 
@@ -1187,6 +1290,7 @@ static int expect(PrismCompiler* compiler, TokenType type, const char* message) 
 
     if (compiler->lexer.current.type != type) {
         compiler->error = message;
+        compiler->error_has_location = 1U;
         return -1;
     }
 
@@ -1453,6 +1557,22 @@ static int emit_call_by_name(PrismCompiler* compiler, const char* name, uint8_t 
 
 static int parse_expression(PrismCompiler* compiler);
 static int parse_statement(PrismCompiler* compiler, int* saw_return);
+
+static int enter_syntax(PrismCompiler* compiler) {
+    if (!compiler->bounded) return 0;
+    if (compiler->nesting == PRISMCC_PROJECT_NESTING_MAX) {
+        compiler->error = "project syntax nests too deeply";
+        compiler->error_has_location = 1U;
+        return -1;
+    }
+    compiler->nesting++;
+    return 0;
+}
+
+static int leave_syntax(PrismCompiler* compiler, int result) {
+    if (compiler->bounded) compiler->nesting--;
+    return result;
+}
 
 static uint8_t guess_expression_type(PrismCompiler* compiler) {
     TokenType type = compiler->lexer.current.type;
@@ -2924,7 +3044,9 @@ static int parse_primary(PrismCompiler* compiler) {
     return -1;
 }
 
-static int parse_unary(PrismCompiler* compiler) {
+static int parse_unary(PrismCompiler* compiler);
+
+static int parse_unary_inner(PrismCompiler* compiler) {
     if (compiler->lexer.current.type == TOK_PLUS) {
         next_token(compiler);
         return parse_unary(compiler);
@@ -2956,6 +3078,11 @@ static int parse_unary(PrismCompiler* compiler) {
     }
 
     return parse_primary(compiler);
+}
+
+static int parse_unary(PrismCompiler* compiler) {
+    if (enter_syntax(compiler) != 0) return -1;
+    return leave_syntax(compiler, parse_unary_inner(compiler));
 }
 
 static int parse_term(PrismCompiler* compiler) {
@@ -3175,7 +3302,8 @@ static int parse_bitwise_or(PrismCompiler* compiler) {
 }
 
 static int parse_expression(PrismCompiler* compiler) {
-    return parse_bitwise_or(compiler);
+    if (enter_syntax(compiler) != 0) return -1;
+    return leave_syntax(compiler, parse_bitwise_or(compiler));
 }
 
 static int parse_block(PrismCompiler* compiler, int* saw_return) {
@@ -3350,7 +3478,7 @@ static int parse_for_statement(PrismCompiler* compiler, int* saw_return) {
     return compiler->error == 0 ? 0 : -1;
 }
 
-static int parse_statement(PrismCompiler* compiler, int* saw_return) {
+static int parse_statement_inner(PrismCompiler* compiler, int* saw_return) {
     if (compiler->lexer.current.type == TOK_LBRACE) {
         return parse_block(compiler, saw_return);
     }
@@ -3919,6 +4047,11 @@ static int parse_statement(PrismCompiler* compiler, int* saw_return) {
     return -1;
 }
 
+static int parse_statement(PrismCompiler* compiler, int* saw_return) {
+    if (enter_syntax(compiler) != 0) return -1;
+    return leave_syntax(compiler, parse_statement_inner(compiler, saw_return));
+}
+
 static int parse_function(PrismCompiler* compiler) {
     char function_name[PRISMCC_MAX_TOKEN_TEXT];
     uint8_t param_types[PRISMCC_MAX_PARAMS] = {0};
@@ -4224,19 +4357,29 @@ static int path_is_driver_package(const char* path) {
     return 1;
 }
 
-int prismcc_compile_file(const char* input_abs_path, const char* output_abs_path, char* out_error, uint32_t out_error_capacity) {
+static int compile_file(const char* input_abs_path, const char* output_abs_path,
+    char* out_error, uint32_t out_error_capacity, PrismCCDiagnostic* diagnostic,
+    ProjectInput* project, int overwrite, uint32_t* preview_size) {
     uint32_t source_size = 0;
     uint32_t vm_image_size;
     uint32_t total_size;
 
-    if (input_abs_path == 0 || output_abs_path == 0) {
+    if (diagnostic != 0) {
+        diagnostic->path[0] = '\0';
+        diagnostic->line = 0U;
+        diagnostic->column = 0U;
+    }
+    if (input_abs_path == 0 || (output_abs_path == 0 && preview_size == 0)) {
         set_error(out_error, out_error_capacity, "invalid compiler paths");
-        return -1;
+        return PRISMCC_PROJECT_COMPILE_ERROR;
     }
 
     source_buffer[0] = '\0';
-    if (preprocess_file_recursive(input_abs_path, 0U, &source_size, out_error, out_error_capacity) != 0) {
-        return -1;
+    source_span_count = 0U;
+    if (preprocess_file_recursive(input_abs_path, 0U, &source_size, out_error,
+        out_error_capacity, project) != 0) {
+        return project != 0 && project->read_error
+            ? PRISMCC_PROJECT_READ_ERROR : PRISMCC_PROJECT_COMPILE_ERROR;
     }
 
     compiler.lexer.src = source_buffer;
@@ -4251,8 +4394,11 @@ int prismcc_compile_file(const char* input_abs_path, const char* output_abs_path
     compiler.struct_count = 0;
     compiler.call_patch_count = 0;
     compiler.main_entry = 0xFFFFFFFFU;
-    compiler.driver_mode = (uint8_t)path_is_driver_package(output_abs_path);
+    compiler.driver_mode = output_abs_path != 0 && path_is_driver_package(output_abs_path);
     compiler.error = 0;
+    compiler.error_has_location = 0U;
+    compiler.bounded = project != 0;
+    compiler.nesting = 0U;
 
     next_token(&compiler);
 
@@ -4264,8 +4410,14 @@ int prismcc_compile_file(const char* input_abs_path, const char* output_abs_path
 
     if (compiler.error != 0) {
         ERROR_LOG("in-OS prismcc compile failed");
-        set_error_with_line(out_error, out_error_capacity, compiler.lexer.current.line, compiler.error);
-        return -1;
+        if (compiler.error_has_location)
+            locate_source(compiler.lexer.current.offset, source_size, diagnostic);
+        if (diagnostic != 0 && diagnostic->line == 0U)
+            set_error(out_error, out_error_capacity, compiler.error);
+        else
+            set_error_with_line(out_error, out_error_capacity,
+                diagnostic != 0 ? diagnostic->line : compiler.lexer.current.line, compiler.error);
+        return PRISMCC_PROJECT_COMPILE_ERROR;
     }
 
     vm_image_size = BCVM_IMAGE_HEADER_SIZE + compiler.code_size + compiler.data_size;
@@ -4318,12 +4470,46 @@ int prismcc_compile_file(const char* input_abs_path, const char* output_abs_path
                 : compiler.functions[(uint32_t)service_index].entry_offset);
     }
 
-    if (vfs_write_file(output_abs_path, (const char*)output_buffer, total_size, 0) != 0) {
-        set_error(out_error, out_error_capacity, "failed to write app output");
-        return -1;
+    int written = preview_size != 0 ? 0 : project != 0
+        ? vfs_replace_file(output_abs_path, (const char*)output_buffer, total_size, overwrite)
+        : vfs_write_file(output_abs_path, (const char*)output_buffer, total_size, 0);
+    if (written != 0) {
+        set_error(out_error, out_error_capacity, written == 1 && project != 0
+            ? "output exists; confirm replacement" : "failed to write app output");
+        return written == 1 && project != 0 ? PRISMCC_PROJECT_OUTPUT_EXISTS
+            : PRISMCC_PROJECT_OUTPUT_ERROR;
     }
 
     DEBUG_LOG("in-OS prismcc compile completed");
     set_error(out_error, out_error_capacity, "ok");
+    if (preview_size != 0) *preview_size = vm_image_size;
     return 0;
+}
+
+int prismcc_compile_project(const char* root, const char* input, const char* output,
+    int overwrite, char* error, uint32_t capacity, PrismCCDiagnostic* diagnostic) {
+    ProjectInput project = {root, 0U, 0U, 0};
+    return compile_file(input, output, error, capacity, diagnostic, &project, overwrite, 0);
+}
+
+int prismcc_compile_preview(const char* root, const char* input, const uint8_t** image,
+    uint32_t* image_size, char* error, uint32_t capacity, PrismCCDiagnostic* diagnostic) {
+    ProjectInput project = {root, 0U, 0U, 0};
+    *image = 0;
+    *image_size = 0U;
+    int result = compile_file(input, 0, error, capacity, diagnostic, &project, 0, image_size);
+    if (result == PRISMCC_PROJECT_OK) *image = output_buffer + PRISM_APP_HEADER_SIZE;
+    return result;
+}
+
+int prismcc_compile_file_diagnostic(const char* input_abs_path, const char* output_abs_path,
+    char* out_error, uint32_t out_error_capacity, PrismCCDiagnostic* diagnostic) {
+    return compile_file(input_abs_path, output_abs_path, out_error, out_error_capacity,
+        diagnostic, 0, 0, 0) == PRISMCC_PROJECT_OK ? 0 : -1;
+}
+
+int prismcc_compile_file(const char* input_abs_path, const char* output_abs_path,
+    char* out_error, uint32_t out_error_capacity) {
+    return prismcc_compile_file_diagnostic(input_abs_path, output_abs_path,
+        out_error, out_error_capacity, 0);
 }

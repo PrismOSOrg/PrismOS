@@ -14,6 +14,7 @@
 #define BCVM_LOCALS_MAX 512U
 #define BCVM_CALL_DEPTH_MAX 32U
 #define BCVM_MAX_STEPS 200000U
+#define BCVM_PREVIEW_SLICE_STEPS 4096U
 #define BCVM_INPUT_MAX 127U
 #define BCVM_HEAP_STRING_MAX 64U
 #define BCVM_HEAP_STRING_BYTES 4096U
@@ -56,6 +57,7 @@ typedef struct {
 } BytecodeVmContext;
 
 static BytecodeVmContext app_vm_context;
+static BytecodeVmContext preview_vm_context;
 static BytecodeVmContext* active_vm_context;
 
 #define vm_input_buffer (active_vm_context->input_buffer)
@@ -308,47 +310,85 @@ static int32_t read_i32le(const uint8_t* source) {
     return (int32_t)read_u32le(source);
 }
 
-static void vm_write_int(int32_t value) {
-    if (value < 0) {
-        console_write_char('-');
-        console_write_uint((unsigned int)(-value));
-        return;
+static void vm_put(BcvmPreview* preview, char c) {
+    if (preview == 0) {
+        console_write_char(c);
+    } else if (preview->length < BCVM_PREVIEW_OUTPUT_MAX) {
+        if (c == '\r') return;
+        preview->output[preview->length++] = c == '\n' ? c
+            : c == '\t' ? ' ' : (c >= 32 && c <= 126) ? c : '?';
+        preview->output[preview->length] = '\0';
+    } else {
+        preview->truncated = 1U;
     }
-
-    console_write_uint((unsigned int)value);
 }
 
-static void vm_write_float(int32_t value) {
-    int32_t abs_value;
-    unsigned int integer_part;
-    unsigned int fraction_part;
-
-    if (value < 0) {
-        console_write_char('-');
+static void vm_write(BcvmPreview* preview, const char* text, uint32_t length) {
+    for (uint32_t i = 0U; i < length; i++) {
+        vm_put(preview, text[i]);
+        if (preview != 0 && preview->truncated) break;
     }
+}
 
-    if (value < 0) {
-        if ((uint32_t)value == 0x80000000U) {
-            abs_value = 2147483647;
-        } else {
-            abs_value = -value;
-        }
+static void vm_write_uint(BcvmPreview* preview, uint32_t value) {
+    if (preview == 0) {
+        console_write_uint(value);
     } else {
-        abs_value = value;
+        char digits[10];
+        uint32_t n = 0U;
+        do {
+            digits[n++] = (char)('0' + value % 10U);
+            value /= 10U;
+        } while (value != 0U);
+        while (n != 0U) vm_put(preview, digits[--n]);
     }
+}
 
-    integer_part = (unsigned int)(abs_value / BCVM_FLOAT_SCALE);
-    fraction_part = (unsigned int)(abs_value % BCVM_FLOAT_SCALE);
+static uint32_t vm_unsigned_magnitude(BcvmPreview* preview, int32_t value) {
+    if (value < 0) {
+        vm_put(preview, '-');
+        return 0U - (uint32_t)value;
+    }
+    return (uint32_t)value;
+}
 
-    console_write_uint(integer_part);
-    console_write_char('.');
-    if (fraction_part < 100U) {
-        console_write_char('0');
+static void vm_write_int(BcvmPreview* preview, int32_t value) {
+    vm_write_uint(preview, vm_unsigned_magnitude(preview, value));
+}
+
+static void vm_write_float(BcvmPreview* preview, int32_t value) {
+    uint32_t magnitude = vm_unsigned_magnitude(preview, value);
+    uint32_t fraction = magnitude % BCVM_FLOAT_SCALE;
+    vm_write_uint(preview, magnitude / BCVM_FLOAT_SCALE);
+    vm_put(preview, '.');
+    if (fraction < 100U) vm_put(preview, '0');
+    if (fraction < 10U) vm_put(preview, '0');
+    vm_write_uint(preview, fraction);
+}
+
+static int preview_parse_int(const BcvmPreviewInput* input, int32_t* value) {
+    uint32_t i = input->length != 0U && input->data[0] == '-';
+    uint32_t negative = i, result = 0U, limit = (uint32_t)INT32_MAX + negative;
+    for (; i < input->length; i++) {
+        uint32_t digit = (uint32_t)((unsigned char)input->data[i] - '0');
+        if (digit > 9U || result > (limit - digit) / 10U) return 0;
+        result = result * 10U + digit;
     }
-    if (fraction_part < 10U) {
-        console_write_char('0');
-    }
-    console_write_uint(fraction_part);
+    *value = (int32_t)(negative ? 0U - result : result);
+    return 1;
+}
+
+int bytecode_vm_preview_input_valid(uint32_t state, const BcvmPreviewInput* input) {
+    int32_t value;
+    if (input->length > sizeof(input->data)) return 0;
+    if (state == BCVM_PREVIEW_INTEGER) return preview_parse_int(input, &value);
+    if (state == BCVM_PREVIEW_KEY)
+        return input->length == 1U && (input->data[0] == '\n' || input->data[0] == '\b'
+            || (input->data[0] >= 32 && input->data[0] <= 126));
+    if (state != BCVM_PREVIEW_TEXT) return 0;
+    for (uint32_t i = 0; i < input->length; i++)
+        if (input->data[i] < 32 || input->data[i] > 126) return 0;
+    return 1;
 }
 
 static void vm_erase_last_echoed_char(void) {
@@ -516,7 +556,7 @@ static int vm_read_header(const uint8_t* image, uint32_t image_size, bcvm_image_
 
 static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
     const char* args, BytecodeVmContext* context, uint32_t entry_offset,
-    int resume) {
+    int resume, BcvmPreview* preview, const BcvmPreviewInput* input) {
     bcvm_image_header_t header;
     const uint8_t* code;
     const uint8_t* data;
@@ -527,6 +567,7 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
     uint32_t call_depth;
     uint32_t pc;
     uint32_t steps;
+    uint32_t slice_steps = 0U;
     int fullscreen_enabled = 0;
 
     (void)args;
@@ -615,10 +656,12 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
     }
 
     while (pc < header.code_size) {
+        if (preview != 0 && slice_steps++ == BCVM_PREVIEW_SLICE_STEPS) goto pause;
         uint8_t opcode = code[pc++];
         steps++;
 
         if (!fullscreen_enabled && steps >= BCVM_MAX_STEPS) {
+            if (preview != 0) preview->state = BCVM_PREVIEW_STEP_LIMIT;
             break;
         }
 
@@ -630,6 +673,29 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
             console_set_cursor_visible(1);
             DEBUG_LOG("BCVM fullscreen quit shortcut triggered");
             return 0;
+        }
+
+        if (preview != 0) {
+            switch (opcode) {
+                case BCVM_OP_SYSTEM:
+                case BCVM_OP_FILE_READ: case BCVM_OP_FILE_WRITE:
+                case BCVM_OP_FILE_APPEND: case BCVM_OP_FILE_EXISTS:
+                case BCVM_OP_SET_FULLSCREEN: case BCVM_OP_DRAW_PIXEL:
+                case BCVM_OP_APP_WAIT_KEY_RELEASE:
+                case BCVM_OP_DRIVER_SERVICE_CALL: case BCVM_OP_DRIVER_SERVICE_FIND:
+                    preview->state = BCVM_PREVIEW_UNSUPPORTED;
+                    return -1;
+                case BCVM_OP_READ_INT: case BCVM_OP_READ_TEXT: case BCVM_OP_APP_READ_KEY:
+                    if (input == 0) {
+                        preview->state = opcode == BCVM_OP_READ_INT ? BCVM_PREVIEW_INTEGER
+                            : opcode == BCVM_OP_READ_TEXT ? BCVM_PREVIEW_TEXT : BCVM_PREVIEW_KEY;
+                        pc--;
+                        steps--;
+                        goto pause;
+                    }
+                    break;
+                default: break;
+            }
         }
 
         switch (opcode) {
@@ -691,17 +757,19 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                 lhs = stack[--sp];
 
                 if (opcode == BCVM_OP_ADD) {
-                    stack[sp++] = lhs + rhs;
+                    stack[sp++] = (int32_t)((uint32_t)lhs + (uint32_t)rhs);
                 } else if (opcode == BCVM_OP_SUB) {
-                    stack[sp++] = lhs - rhs;
+                    stack[sp++] = (int32_t)((uint32_t)lhs - (uint32_t)rhs);
                 } else if (opcode == BCVM_OP_MUL) {
-                    stack[sp++] = lhs * rhs;
+                    stack[sp++] = (int32_t)((uint32_t)lhs * (uint32_t)rhs);
                 } else {
                     if (rhs == 0) {
                         ERROR_LOG("BCVM divide by zero");
                         return -1;
                     }
-                    stack[sp++] = (opcode == BCVM_OP_DIV) ? (lhs / rhs) : (lhs % rhs);
+                    stack[sp++] = lhs == INT32_MIN && rhs == -1
+                        ? (opcode == BCVM_OP_DIV ? INT32_MIN : 0)
+                        : (opcode == BCVM_OP_DIV ? lhs / rhs : lhs % rhs);
                 }
                 break;
             }
@@ -754,11 +822,14 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                 if (opcode == BCVM_OP_FMUL) {
                     int32_t lhs_whole = lhs / BCVM_FLOAT_SCALE;
                     int32_t lhs_fraction = lhs % BCVM_FLOAT_SCALE;
-                    result = lhs_whole * rhs + (lhs_fraction * rhs) / BCVM_FLOAT_SCALE;
+                    int32_t product = (int32_t)((uint32_t)lhs_fraction * (uint32_t)rhs);
+                    result = (int32_t)((uint32_t)lhs_whole * (uint32_t)rhs
+                        + (uint32_t)(product / BCVM_FLOAT_SCALE));
                 } else {
-                    int32_t lhs_whole = lhs / rhs;
-                    int32_t lhs_fraction = lhs % rhs;
-                    result = lhs_whole * BCVM_FLOAT_SCALE + (lhs_fraction * BCVM_FLOAT_SCALE) / rhs;
+                    int32_t lhs_whole = lhs == INT32_MIN && rhs == -1 ? INT32_MIN : lhs / rhs;
+                    int32_t lhs_fraction = lhs == INT32_MIN && rhs == -1 ? 0 : lhs % rhs;
+                    int32_t scaled = (int32_t)((uint32_t)lhs_fraction * BCVM_FLOAT_SCALE);
+                    result = (int32_t)((uint32_t)lhs_whole * BCVM_FLOAT_SCALE + (uint32_t)(scaled / rhs));
                 }
 
                 stack[sp++] = (int32_t)result;
@@ -768,7 +839,7 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                 if (sp == 0U) {
                     return -1;
                 }
-                stack[sp - 1U] = -stack[sp - 1U];
+                stack[sp - 1U] = (int32_t)(0U - (uint32_t)stack[sp - 1U]);
                 break;
             }
             case BCVM_OP_BIT_NOT:
@@ -922,9 +993,7 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                     return -1;
                 }
 
-                for (uint32_t i = 0; i < (uint32_t)length; i++) {
-                    console_write_char((char)data[offset + i]);
-                }
+                vm_write(preview, (const char*)data + offset, length);
                 break;
             }
             case BCVM_OP_SYSTEM: {
@@ -961,7 +1030,7 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                     return -1;
                 }
 
-                vm_write_int(stack[--sp]);
+                vm_write_int(preview, stack[--sp]);
                 break;
             }
             case BCVM_OP_PRINT_FLOAT:
@@ -969,7 +1038,7 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                     return -1;
                 }
 
-                vm_write_float(stack[--sp]);
+                vm_write_float(preview, stack[--sp]);
                 break;
             case BCVM_OP_PRINT_COLOR_STR: {
                 uint16_t offset;
@@ -994,11 +1063,9 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                     color_value = 0;
                 }
 
-                console_set_fg_color((VGA_Color)((uint32_t)color_value & 0x0FU));
-                for (uint32_t i = 0; i < (uint32_t)length; i++) {
-                    console_write_char((char)data[offset + i]);
-                }
-                console_set_fg_color(COLOR_WHITE);
+                if (preview == 0) console_set_fg_color((VGA_Color)((uint32_t)color_value & 0x0FU));
+                vm_write(preview, (const char*)data + offset, length);
+                if (preview == 0) console_set_fg_color(COLOR_WHITE);
                 break;
             }
             case BCVM_OP_PRINT_STR_VAL: {
@@ -1013,9 +1080,7 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                     return -1;
                 }
 
-                for (uint16_t i = 0; i < string_len; i++) {
-                    console_write_char(string_ptr[i]);
-                }
+                vm_write(preview, string_ptr, string_len);
                 break;
             }
             case BCVM_OP_PRINT_COLOR_STR_VAL: {
@@ -1033,28 +1098,34 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                 }
 
                 sp -= 2U;
-                console_set_fg_color((VGA_Color)((uint32_t)color_value & 0x0FU));
-                for (uint16_t i = 0; i < string_len; i++) {
-                    console_write_char(string_ptr[i]);
-                }
-                console_set_fg_color(COLOR_WHITE);
+                if (preview == 0) console_set_fg_color((VGA_Color)((uint32_t)color_value & 0x0FU));
+                vm_write(preview, string_ptr, string_len);
+                if (preview == 0) console_set_fg_color(COLOR_WHITE);
                 break;
             }
             case BCVM_OP_PRINT_NL:
-                console_write_char('\n');
+                vm_put(preview, '\n');
                 break;
             case BCVM_OP_PRINT_CHAR:
                 if (sp == 0U) {
                     return -1;
                 }
 
-                console_write_char((char)(stack[--sp] & 0xFF));
+                vm_put(preview, (char)(stack[--sp] & 0xFF));
                 break;
             case BCVM_OP_READ_INT:
                 if (sp >= BCVM_STACK_MAX) {
                     return -1;
                 }
-                stack[sp++] = vm_read_int();
+                if (preview == 0) stack[sp++] = vm_read_int();
+                else {
+                    int32_t value;
+                    if (!preview_parse_int(input, &value)) return -1;
+                    stack[sp++] = value;
+                    vm_write(preview, input->data, input->length);
+                    vm_put(preview, '\n');
+                    input = 0;
+                }
                 break;
             case BCVM_OP_READ_TEXT: {
                 uint32_t descriptor;
@@ -1062,17 +1133,23 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                     return -1;
                 }
 
-                if (vm_read_text(&descriptor) != 0) {
-                    return -1;
+                if (preview == 0) {
+                    if (vm_read_text(&descriptor) != 0) return -1;
+                } else {
+                    vm_input_length = (uint16_t)input->length;
+                    for (uint32_t i = 0U; i < input->length; i++) vm_input_buffer[i] = input->data[i];
+                    vm_input_buffer[vm_input_length] = '\0';
+                    if (vm_store_heap_string(vm_input_buffer, vm_input_length, &descriptor) != 0) return -1;
+                    vm_write(preview, input->data, input->length);
+                    vm_put(preview, '\n');
+                    input = 0;
                 }
 
                 stack[sp++] = (int32_t)descriptor;
                 break;
             }
             case BCVM_OP_PRINT_INPUT:
-                for (uint16_t i = 0; i < vm_input_length; i++) {
-                    console_write_char(vm_input_buffer[i]);
-                }
+                vm_write(preview, vm_input_buffer, vm_input_length);
                 break;
             case BCVM_OP_INPUT_LEN:
                 if (sp >= BCVM_STACK_MAX) {
@@ -1350,12 +1427,17 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                 if (sp >= BCVM_STACK_MAX) {
                     return -1;
                 }
-                stack[sp++] = vm_poll_quit_request() ? 1 : 0;
+                stack[sp++] = preview == 0 && vm_poll_quit_request() ? 1 : 0;
                 break;
             case BCVM_OP_APP_READ_KEY: {
                 KeyEvent event;
                 if (sp >= BCVM_STACK_MAX) {
                     return -1;
+                }
+                if (preview != 0) {
+                    stack[sp++] = (unsigned char)input->data[0];
+                    input = 0;
+                    break;
                 }
                 do {
                     event = keyboard_read_event();
@@ -1407,7 +1489,7 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                 break;
             }
             case BCVM_OP_APP_EXIT:
-                console_set_cursor_visible(1);
+                if (preview == 0) console_set_cursor_visible(1);
                 DEBUG_LOG("BCVM app exit requested");
                 return 0;
             case BCVM_OP_DRAW_PIXEL: {
@@ -1465,6 +1547,7 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
             case BCVM_OP_DRIVER_IRQ_READ:
             case BCVM_OP_DRIVER_IRQ_DROPPED:
             case BCVM_OP_DRIVER_IRQ_ACK:
+                if (preview != 0) preview->state = BCVM_PREVIEW_UNSUPPORTED;
                 ERROR_LOG("BCVM driver opcode rejected outside ring-3 VM");
                 return -1;
             case BCVM_OP_POP:
@@ -1481,7 +1564,7 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
 
                 if (call_depth == 0U) {
                     context->return_value = stack[sp - 1U];
-                    console_set_cursor_visible(1);
+                    if (preview == 0) console_set_cursor_visible(1);
                     DEBUG_LOG("BCVM finished");
                     return 0;
                 }
@@ -1498,7 +1581,7 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                 break;
             case BCVM_OP_HALT:
                 context->return_value = 0;
-                console_set_cursor_visible(1);
+                if (preview == 0) console_set_cursor_visible(1);
                 DEBUG_LOG("BCVM finished");
                 return 0;
             default:
@@ -1509,12 +1592,41 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
 
     ERROR_LOG("BCVM execution aborted");
     return -1;
+
+pause:
+    context->pc = pc;
+    context->sp = sp;
+    context->call_depth = call_depth;
+    context->steps = steps;
+    return 1;
 }
 
 int bytecode_vm_run(const uint8_t* image, uint32_t image_size, const char* args)
 {
     return bytecode_vm_run_context(image, image_size, args,
-        &app_vm_context, 0xFFFFFFFFU, 0);
+        &app_vm_context, 0xFFFFFFFFU, 0, 0, 0);
+}
+
+void bytecode_vm_preview_slice(const uint8_t* image, uint32_t image_size,
+    BcvmPreview* preview, const BcvmPreviewInput* input, int resume) {
+    if (input != 0 && (!resume || !bytecode_vm_preview_input_valid(preview->state, input))) {
+        preview->state = BCVM_PREVIEW_FAULT;
+        return;
+    }
+    preview->state = BCVM_PREVIEW_RUNNING;
+    if (!resume) {
+        preview->length = preview->truncated = 0U;
+        preview->exit_code = 0;
+        preview->output[0] = '\0';
+    }
+    int result = bytecode_vm_run_context(image, image_size, 0, &preview_vm_context,
+        UINT32_MAX, resume, preview, input);
+    if (result == 0) {
+        preview->state = BCVM_PREVIEW_EXITED;
+        preview->exit_code = preview_vm_context.return_value;
+    } else if (result < 0 && preview->state == BCVM_PREVIEW_RUNNING) {
+        preview->state = BCVM_PREVIEW_FAULT;
+    }
 }
 
 int bytecode_vm_driver_slice(const uint8_t* image, uint32_t image_size,

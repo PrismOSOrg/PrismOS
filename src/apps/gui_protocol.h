@@ -42,11 +42,20 @@ enum {
     GUI_SERVICE_BITMAP,
     GUI_SERVICE_OPEN_FILE,
     GUI_SERVICE_OPEN_ARGUMENT,
-    GUI_SERVICE_READ_SEGMENT
+    GUI_SERVICE_READ_SEGMENT,
+    GUI_SERVICE_CLOSE_EVENTS,
+    GUI_SERVICE_IDE_WRITE,
+    GUI_SERVICE_IDE_BUILD,
+    GUI_SERVICE_IDE_BUILD_STATUS,
+    GUI_SERVICE_IDE_RENAME,
+    GUI_SERVICE_IDE_RUN,
+    GUI_SERVICE_IDE_RUN_STATUS,
+    GUI_SERVICE_IDE_RUN_INPUT,
+    GUI_SERVICE_IDE_RUN_STOP
 };
 
 enum { GUI_EVENT_NONE = 0, GUI_EVENT_CLICK, GUI_EVENT_KEY, GUI_EVENT_REFRESH, GUI_EVENT_TASKS_CHANGED,
-    GUI_EVENT_RESIZE };
+    GUI_EVENT_RESIZE, GUI_EVENT_CLOSE };
 enum { GUI_COMPONENT_LABEL = 1, GUI_COMPONENT_BUTTON, GUI_COMPONENT_INPUT, GUI_COMPONENT_ROW,
     GUI_COMPONENT_CELLS, GUI_COMPONENT_TAB, GUI_COMPONENT_TAB_ACTIVE, GUI_COMPONENT_TOOL,
     GUI_COMPONENT_BITMAP };
@@ -129,5 +138,29 @@ typedef struct {
     uint32_t offset, size, total;
     uint8_t data[GUI_FILE_SEGMENT_SIZE];
 } GuiFileSegment;
+
+typedef struct {
+    char path[GUI_PATH_MAX];
+    uint32_t size, overwrite;
+    char data[GUI_FILE_SEGMENT_SIZE];
+} GuiIdeWrite;
+
+typedef struct {
+    char path[GUI_PATH_MAX];
+    char name[13];
+} GuiIdeRename;
+
+enum { GUI_IDE_PENDING, GUI_IDE_OK, GUI_IDE_COMPILE_ERROR, GUI_IDE_READ_ERROR,
+    GUI_IDE_OUTPUT_ERROR, GUI_IDE_OUTPUT_EXISTS, GUI_IDE_MANIFEST_ERROR, GUI_IDE_TARGET_ERROR };
+
+typedef struct {
+    char root[GUI_PATH_MAX];
+    uint32_t overwrite;
+} GuiIdeBuildRequest;
+
+typedef struct {
+    uint32_t result, line, column;
+    char path[GUI_PATH_MAX], output[GUI_PATH_MAX], message[128];
+} GuiIdeBuildResult;
 
 #endif

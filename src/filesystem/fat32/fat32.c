@@ -421,6 +421,8 @@ static int allocate_cluster(uint32_t* out_cluster) {
             }
 
             if (clear_cluster(cluster) != 0) {
+                if (write_fat_entry(cluster, FAT32_CLUSTER_FREE) != 0)
+                    ERROR_LOG("failed to release uninitialized FAT32 cluster");
                 return -1;
             }
 
@@ -939,6 +941,73 @@ int fat32_write_file(const char* abs_path, const char* data, uint32_t size, int 
     set_entry_cluster(ref.entry, first_cluster);
     write_u32le(&ref.entry[28], final_size);
     return write_directory_entry(ref.sector, ref.offset, ref.entry);
+}
+
+int fat32_replace_file(const char* abs_path, const char* data, uint32_t size, int overwrite) {
+    uint32_t parent, sector = 0U, offset = 0U, first = 0U, last = 0U, original = 0U;
+    uint32_t copied = 0U;
+    uint8_t leaf[11];
+    DirEntryRef ref;
+    int found, result;
+    if (!fs.mounted || (size != 0U && data == NULL)
+        || resolve_parent_and_leaf(abs_path, &parent, leaf) != 0) return -1;
+    found = find_entry_in_directory(parent, leaf, &ref, &sector, &offset);
+    if (found < 0) return -1;
+    if (found == 1) {
+        if ((ref.entry[11] & FAT32_ATTR_DIRECTORY) != 0U) return -1;
+        if (!overwrite) return 1;
+        original = entry_cluster(ref.entry);
+    }
+    while (copied < size) {
+        uint32_t next, chunk = cluster_bytes();
+        if (chunk > size - copied) chunk = size - copied;
+        if (allocate_cluster(&next) != 0) goto fail;
+        if (last != 0U && write_fat_entry(last, next) != 0) {
+            if (free_cluster_chain(next) != 0) ERROR_LOG("failed to release replacement cluster");
+            goto fail;
+        }
+        if (first == 0U) first = next;
+        last = next;
+        if (write_cluster_bytes(next, 0U, (const uint8_t*)data + copied, chunk) != 0) goto fail;
+        copied += chunk;
+    }
+    if (found == 1) {
+        set_entry_cluster(ref.entry, first);
+        write_u32le(&ref.entry[28], size);
+        result = write_directory_entry(ref.sector, ref.offset, ref.entry);
+    } else {
+        result = create_entry_in_directory(parent, leaf, 0x20U, first, size);
+    }
+    if (result != 0) {
+        /* A failed flush may leave a published directory entry. Do not free its data. */
+        found = find_entry_in_directory(parent, leaf, &ref, &sector, &offset);
+        if (found < 0 || (found == 1 && entry_cluster(ref.entry) == first)) {
+            ERROR_LOG("could not confirm FAT32 replacement commit; keeping both chains");
+            return -1;
+        }
+        goto fail;
+    }
+    if (is_data_cluster(original) && free_cluster_chain(original) != 0)
+        ERROR_LOG("replacement committed, but old FAT32 clusters could not be released");
+    return 0;
+
+fail:
+    if (first != 0U && free_cluster_chain(first) != 0)
+        ERROR_LOG("failed to release uncommitted FAT32 replacement");
+    return -1;
+}
+
+int fat32_rename(const char* abs_path, const char* new_name) {
+    uint32_t parent, sector = 0U, offset = 0U;
+    uint8_t leaf[11];
+    DirEntryRef original, conflict;
+    if (!fs.mounted || new_name == NULL || component_to_short_name(new_name, leaf) != 0
+        || find_path_entry(abs_path, &parent, &original) != 0) return -1;
+    if (memory_equal(original.entry, leaf, sizeof(leaf))) return 0;
+    if (find_entry_in_directory(parent, leaf, &conflict, &sector, &offset) != 0) return -1;
+    memory_copy(original.entry, leaf, sizeof(leaf));
+    original.entry[12] &= (uint8_t)~0x18U;
+    return write_directory_entry(original.sector, original.offset, original.entry);
 }
 
 int fat32_read_file(const char* abs_path, char* out, uint32_t out_capacity, uint32_t* out_size) {

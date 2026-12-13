@@ -57,10 +57,14 @@ void _start(void) {
                         gui_copy(state.message, "Application opened.", sizeof(state.message));
                     else gui_copy(state.message, "Could not open application ID.", sizeof(state.message));
                 } else if (event.id == 3U) {
-                    if (state.selected != 0U && gui_call(GUI_SERVICE_TASK_CLOSE, 0, state.selected) == 0) {
-                        state.selected = 0U;
-                        gui_copy(state.message, "Task closed.", sizeof(state.message));
-                    } else gui_copy(state.message, "Select a running task.", sizeof(state.message));
+                    if (state.selected == 0U)
+                        gui_copy(state.message, "Select a running task.", sizeof(state.message));
+                    else {
+                        int closed = gui_call(GUI_SERVICE_TASK_CLOSE, 0, state.selected);
+                        if (closed == 0) state.selected = 0U;
+                        gui_copy(state.message, closed == 0 ? "Task closed." : closed == 1
+                            ? "Close requested; check the app window." : "Could not close task.", sizeof(state.message));
+                    }
                 } else if (event.id >= 100U && event.id < 104U) {
                     state.selected = state.rows[event.id - 100U];
                     state.input_active = 0;

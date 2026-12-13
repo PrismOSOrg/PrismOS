@@ -8,6 +8,8 @@ This document describes the current feature set of the in-OS PrismCC compiler an
 - VM runtime: `src/apps/bytecode_vm.c`
 - Bytecode format/opcodes: `src/apps/app_format.h`
 - Shell integration command: `cc <input.c> <output.app>`
+- Desktop integration: [PrismIDE](docs/PRISMIDE.md) builds APP and PDR projects
+  with the same in-OS compiler.
 
 PrismCC compiles a C-like subset into BCVM bytecode packaged in the Prism app format.
 
@@ -50,6 +52,16 @@ Notes:
 - Header files (`.h`) are supported as normal include targets.
 - Includes are expanded before lexing/parsing (single translation unit).
 - Cyclic includes are rejected.
+
+### Compiler diagnostic API
+
+Kernel callers can use `prismcc_compile_file_diagnostic` for a source path and
+1-based line and byte column on lexical and expected-token errors, including
+errors in included files. A zero line and column and empty path mean no reliable
+location is available, including for other compiler errors, preprocessing and
+output failures, and source regions beyond the 256-span mapping limit. The
+error string still describes the failure. The existing `prismcc_compile_file`
+interface remains available.
 
 ## Language: Statements and Control Flow
 

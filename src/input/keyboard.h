@@ -17,6 +17,8 @@ typedef enum {
     KEY_EVENT_END,
     KEY_EVENT_COPY,
     KEY_EVENT_PASTE,
+    KEY_EVENT_PAGE_UP,
+    KEY_EVENT_PAGE_DOWN,
 } KeyEventType;
 
 #define KEY_MOD_SHIFT 0x01U

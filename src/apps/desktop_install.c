@@ -99,10 +99,11 @@ int desktop_install_defaults(const void* boot_info) {
     const uint8_t* end;
     const BootModule* tag;
     int desktop_exists, pending, modules = 0, is_directory, terminal_installed, terminal_modules = 0;
-    int install_desktop;
+    int install_desktop, ide_installed;
     if (info == 0 || entry_exists("/", "DESKTOP", &desktop_exists) != 0
         || entry_exists("/DATA", "DESKINIT", &pending) != 0
-        || entry_exists("/DATA", "TERM1", &terminal_installed) != 0) return -1;
+        || entry_exists("/DATA", "TERM1", &terminal_installed) != 0
+        || entry_exists("/DATA", "IDE1", &ide_installed) != 0) return -1;
     if (desktop_exists && (vfs_path_is_dir("/DESKTOP", &is_directory) != 0 || !is_directory)) return -1;
     install_desktop = !desktop_exists || pending;
     if (install_desktop && !pending && vfs_write_file("/DATA/DESKINIT", "1", 1U, 0) != 0) return -1;
@@ -121,6 +122,14 @@ int desktop_install_defaults(const void* boot_info) {
                 return -1;
             }
             modules++;
+        } else if (!ide_installed && tag->type == 3U
+            && tag->size >= sizeof(*tag) + sizeof("ideinit:PRISMIDE.APP")
+            && strncmp(tag->name, "ideinit:PRISMIDE.APP", sizeof("ideinit:PRISMIDE.APP")) == 0) {
+            int exists;
+            if (entry_exists("/DESKTOP", "PRISMIDE.APP", &exists) != 0
+                || (!exists && install_module(tag, "ideinit:", "/DESKTOP", PRISM_APP_FLAG_GUI, 1) != 0)
+                || vfs_write_file("/DATA/IDE1", "1", 1U, 0) != 0) return -1;
+            ide_installed = 1;
         } else if (tag->type == 3U && tag->size >= sizeof(*tag) + 8U
             && strncmp(tag->name, "appinit:", 8U) == 0) {
             if (!terminal_installed && tag->size >= sizeof(*tag) + 8U + sizeof("TERMINAL.APP")

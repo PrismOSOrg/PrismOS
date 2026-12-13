@@ -40,6 +40,9 @@ void fat32_unmount(void);
 int fat32_list_dir(const char* abs_path, fat32_list_visitor_t visitor, void* context);
 int fat32_touch_file(const char* abs_path);
 int fat32_write_file(const char* abs_path, const char* data, uint32_t size, int append);
+/* Replace only after the new cluster chain has been written. */
+int fat32_replace_file(const char* abs_path, const char* data, uint32_t size, int overwrite);
+int fat32_rename(const char* abs_path, const char* new_name);
 int fat32_read_file(const char* abs_path, char* out, uint32_t out_capacity, uint32_t* out_size);
 int fat32_read_file_segment(const char* abs_path, uint32_t offset, char* out,
     uint32_t capacity, uint32_t* out_size, uint32_t* out_total_size);
