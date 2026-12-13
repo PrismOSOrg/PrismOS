@@ -8,8 +8,12 @@ This document describes the current feature set of the in-OS PrismCC compiler an
 - VM runtime: `src/apps/bytecode_vm.c`
 - Bytecode format/opcodes: `src/apps/app_format.h`
 - Shell integration command: `cc <input.c> <output.app>`
-- Desktop integration: [PrismIDE](docs/PRISMIDE.md) builds APP and PDR projects
-  with the same in-OS compiler.
+- Desktop integration: [PrismIDE](docs/PRISMIDE.md) builds APP, PDR, and
+  [PrismOS Application](docs/PRISMOS_APPLICATION_API.md) projects with the
+  same in-OS compiler. Application projects use a restricted runtime with
+  an opt-in versioned API; not all legacy built-ins below apply to them.
+  [GUI Application projects](docs/PRISMOS_GUI_APPLICATIONS.md) use the same
+  compiler with desktop-specific layout and activation APIs.
 
 PrismCC compiles a C-like subset into BCVM bytecode packaged in the Prism app format.
 

@@ -229,9 +229,14 @@ button to terminate an application. Use the **Console** button to return to the
 shell (this closes desktop applications); run `desktop` in the shell to reopen
 the desktop. Escape does not exit the desktop. Other files and
 folders can be browsed with File Manager, rather than opened directly from the
-desktop. File Manager can also launch GUI `.APP` files, preview other files,
-and create or delete files and empty folders. Filenames use FAT32 8.3 format;
-file previews show at most 256 bytes, with non-printable bytes shown as dots.
+desktop. File Manager has a path bar, file list with type and size, and
+toolbar actions for opening, creating, renaming, deleting, and refreshing
+entries. Select a file and use Cut/Copy/Paste or Ctrl+X/C/V to move or copy
+files between folders; directory transfers are not supported. Enter opens the
+selected item, and Ctrl+R refreshes the current folder. New files are created
+empty; use `edit <path>` in the shell to edit text. Delete requires
+confirmation, and folders must be empty. Filenames use FAT32 8.3 format.
+File Manager previews at most 256 bytes, with non-printable bytes shown as dots.
 
 Settings can switch between 800x600 and 1920x1080 immediately on QEMU's standard
 VGA device and VirtualBox's VBE-compatible graphics adapter when the framebuffer
@@ -288,9 +293,13 @@ to receive viewer updates.
 
 Open **PRISMIDE.APP** on the desktop to edit and build PrismCC projects. It
 supports tabbed editing, lexical completion, project browsing, APP and PDR
-builds, and running APP projects with text input and output. See the
-[PrismIDE guide](docs/PRISMIDE.md) for the project format, shortcuts and
-limits. The original console IDE remains available.
+builds, and running text projects in the IDE. Choose **PrismOS Application**
+under **New** to use the [Application API](docs/PRISMOS_APPLICATION_API.md)
+and build a distributable console package with scoped persistent data. See
+the [PrismIDE guide](docs/PRISMIDE.md) for project formats and shortcuts.
+Choose **PrismOS GUI Application** to [build a desktop app](docs/PRISMOS_GUI_APPLICATIONS.md)
+with a source-editable layout, events, and a live Run window.
+The original console IDE remains available.
 
 The basic TrueType renderer accepts UTF-8 and Unicode codepoints in format-4
 BMP character maps, and supports simple and XY-positioned composite outlines;

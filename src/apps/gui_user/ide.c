@@ -1,4 +1,5 @@
 #include "apps/gui_user/sdk.h"
+#include "apps/application_api.h"
 #include "apps/bytecode_preview.h"
 #include "apps/ide_model.h"
 #include "input/keyboard.h"
@@ -34,8 +35,16 @@ enum {
     SHOW_OUTPUT, SHOW_PROBLEMS, REFRESH, OPEN_ENTRY, UP_DIRECTORY, PREVIOUS_PAGE, NEXT_PAGE,
     NEXT_TAB, COMPLETE, HELP, FIND_REPLACE, OPEN_RECENT, RENAME_ENTRY, RUN, STOP, SHOW_RUN
 };
-enum { PROMPT_NONE, PROMPT_TEXT, PROMPT_DIRTY, PROMPT_DELETE, PROMPT_OVERWRITE, PROMPT_MENU };
+enum { PROMPT_NONE, PROMPT_TEXT, PROMPT_DIRTY, PROMPT_DELETE, PROMPT_OVERWRITE, PROMPT_MENU, PROMPT_PROJECT_TYPE };
 enum { TAB_ID = 100, ENTRY_ID = 200 };
+
+static const struct { uint32_t target; const char* name; } project_types[] = {
+    {IDE_TARGET_APP, "1  PrismCC APP (legacy bytecode)"},
+    {IDE_TARGET_APPLICATION, "2  PrismOS Application (text API v" PRISM_APPLICATION_API_TEXT ")"},
+    {IDE_TARGET_PDR, "3  PDR (driver)"},
+    {IDE_TARGET_GUI, "4  PrismOS GUI Application"}
+};
+#define PROJECT_TYPES ((uint32_t)(sizeof(project_types) / sizeof(project_types[0])))
 
 typedef struct {
     char path[GUI_PATH_MAX];
@@ -63,7 +72,7 @@ typedef struct {
     uint32_t log_count, panel_scroll, panel_scroll_limit, build_revision;
     GuiIdeBuildResult result;
     int prompt, action;
-    uint32_t menu_index;
+    uint32_t menu_index, project_type_index;
     char input[GUI_PATH_MAX], clipboard[IDE_SOURCE_MAX];
     uint32_t clipboard_size;
     Suggestion choices[SUGGESTIONS];
@@ -365,7 +374,7 @@ static void remember_project(Ide* ide) {
 
 static void project_switch(Ide* ide, int create) {
     char root[GUI_PATH_MAX] = IDE_PROJECT_BASE, path[GUI_PATH_MAX];
-    IdeProject project = {{0}, "MAIN.C", IDE_TARGET_APP};
+    IdeProject project = {{0}, "MAIN.C", IDE_TARGET_APP, 0U};
     ide_upper(ide->input);
     if (!ide_name(ide->input, 1)) {
         status(ide, "Use a 1-8 character project folder: A-Z, 0-9, _ or -.");
@@ -374,17 +383,41 @@ static void project_switch(Ide* ide, int create) {
     gui_copy(project.name, ide->input, sizeof(project.name));
     gui_append(root, ide->input, sizeof(root));
     if (create) {
-        static const char starter[] = "int main() {\n    print(\"Hello from PrismIDE\");\n    return 0;\n}\n";
+        static const char app_starter[] = "int main() {\n    print(\"Hello from PrismIDE\");\n    return 0;\n}\n";
+        static const char driver_starter[] = "int driver_init() { return 0; }\n"
+            "void driver_poll() {}\nvoid driver_shutdown() {}\nint main() { return 0; }\n";
+        project.target = project_types[ide->project_type_index].target;
+        const char* starter = project.target == IDE_TARGET_GUI ? ide_gui_starter
+            : project.target == IDE_TARGET_APPLICATION ? ide_application_starter
+            : project.target == IDE_TARGET_PDR ? driver_starter : app_starter;
+        if (project.target == IDE_TARGET_APPLICATION || project.target == IDE_TARGET_GUI)
+            project.api_version = PRISM_APPLICATION_API;
         if (gui_call(GUI_SERVICE_CREATE_DIRECTORY, root, 0U) != 0) {
             status(ide, "Could not create project directory; it may already exist.");
             return;
         }
         if (!ide_join(ide->write.path, root, project.source)) { status(ide, "Invalid source path."); return; }
-        ide->write.size = sizeof(starter) - 1U;
+        ide->write.size = ide_length(starter);
         ide->write.overwrite = 0U;
         bytes(ide->write.data, starter, ide->write.size);
-        if (gui_call(GUI_SERVICE_IDE_WRITE, &ide->write, 0U) != 0 || !write_manifest(ide, root, &project, 0U)) {
-            status(ide, "Setup failed. Check disk space; the new folder may contain MAIN.C.");
+        if (gui_call(GUI_SERVICE_IDE_WRITE, &ide->write, 0U) != 0) {
+            status(ide, "Could not write MAIN.C in the new project folder.");
+            return;
+        }
+        if (project.target == IDE_TARGET_GUI) {
+            if (!ide_join(ide->write.path, root, IDE_GUI_LAYOUT)) {
+                status(ide, "Invalid GUI layout path.");
+                return;
+            }
+            ide->write.size = ide_length(ide_gui_layout);
+            bytes(ide->write.data, ide_gui_layout, ide->write.size);
+            if (gui_call(GUI_SERVICE_IDE_WRITE, &ide->write, 0U) != 0) {
+                status(ide, "Could not write LAYOUT.H in the new project folder.");
+                return;
+            }
+        }
+        if (!write_manifest(ide, root, &project, 0U)) {
+            status(ide, "Setup failed: could not write PROJECT.PRJ.");
             return;
         }
     } else {
@@ -392,9 +425,11 @@ static void project_switch(Ide* ide, int create) {
             status(ide, "Cannot read PROJECT.PRJ. Check the folder name or choose New Project.");
             return;
         }
-        if (ide->read.total != ide->read.size
-            || !ide_manifest_parse((const char*)ide->read.data, ide->read.size, &project)) {
-            status(ide, "Invalid PROJECT.PRJ: check PRISMIDE 1, NAME, SOURCE and TARGET.");
+        int parsed = ide->read.total == ide->read.size
+            ? ide_manifest_parse((const char*)ide->read.data, ide->read.size, &project) : IDE_MANIFEST_INVALID;
+        if (parsed != IDE_MANIFEST_OK) {
+            status(ide, parsed == IDE_MANIFEST_UNSUPPORTED_API ? "Unsupported Application API in PROJECT.PRJ."
+                : "Invalid PROJECT.PRJ: check PRISMIDE 1, NAME, SOURCE, TARGET and any API field.");
             return;
         }
     }
@@ -507,7 +542,9 @@ static void log_line(Ide* ide, const char* leading, const char* text) {
 }
 
 static const char* target(const Ide* ide) {
-    return ide->project.target == IDE_TARGET_PDR ? "PDR" : "APP";
+    return ide->project.target == IDE_TARGET_GUI ? "GUI API v" PRISM_APPLICATION_API_TEXT
+        : ide->project.target == IDE_TARGET_PDR ? "PDR"
+        : ide->project.target == IDE_TARGET_APPLICATION ? "App API v" PRISM_APPLICATION_API_TEXT : "APP";
 }
 
 static void start_build(Ide* ide, uint32_t overwrite, int run) {
@@ -518,6 +555,8 @@ static void start_build(Ide* ide, uint32_t overwrite, int run) {
     ide->result.result = GUI_IDE_PENDING;
     log_line(ide, "PrismCC started: ", ide->project.source);
     log_line(ide, "Target: ", target(ide));
+    if (run && ide->project.api_version != 0U)
+        log_line(ide, "Preview: persistent data is available only when launching the built package.", "");
     if (gui_call(run ? GUI_SERVICE_IDE_RUN : GUI_SERVICE_IDE_BUILD, &request, 0U) != 0) {
         log_line(ide, "Build request failed.", "");
         status(ide, "Could not queue the build.");
@@ -538,6 +577,8 @@ static const char* build_label(uint32_t result) {
         case GUI_IDE_OUTPUT_EXISTS: return "Output already exists";
         case GUI_IDE_MANIFEST_ERROR: return "Manifest error";
         case GUI_IDE_TARGET_ERROR: return "Unsupported run target";
+        case GUI_IDE_API_VERSION_ERROR: return "Unsupported Application API";
+        case GUI_IDE_LAUNCH_ERROR: return "Could not open GUI preview";
         default: return "Not built";
     }
 }
@@ -564,7 +605,8 @@ static void poll_build(Ide* ide) {
         ide->panel_scroll = UINT32_MAX;
         ide->focus = TOOLS;
         ide->run_input.length = 0U;
-        status(ide, "Running... Ctrl+Esc stops.");
+        status(ide, ide->project.target == IDE_TARGET_GUI
+            ? "GUI preview opened in its own window." : "Running... Ctrl+Esc stops.");
     } else if (ide->result.result == GUI_IDE_OK) {
         uint32_t entry = ide->entry;
         if (browse(ide, ide->directory.path, ide->directory.offset) && entry < ide->directory.count)
@@ -580,13 +622,16 @@ static int run_waiting(const Ide* ide) {
 
 static const char* run_label(const Ide* ide, char text[LOG_WIDTH]) {
     switch (ide->preview.state) {
-        case BCVM_PREVIEW_RUNNING: return "Running... Ctrl+Esc stops.";
+        case BCVM_PREVIEW_RUNNING: return ide->project.target == IDE_TARGET_GUI
+            ? "GUI window open. Close it or use Ctrl+Esc to stop." : "Running... Ctrl+Esc stops.";
         case BCVM_PREVIEW_TEXT: return "Waiting for text input. Type and press Enter.";
         case BCVM_PREVIEW_INTEGER: return "Waiting for an integer. Type and press Enter.";
         case BCVM_PREVIEW_KEY: return "Waiting for a key. Ctrl+Esc stops.";
         case BCVM_PREVIEW_STOPPED: return "Execution stopped.";
         case BCVM_PREVIEW_STEP_LIMIT: return "Execution stopped: instruction limit reached.";
-        case BCVM_PREVIEW_UNSUPPORTED: return "Execution stopped: operation unavailable in text preview.";
+        case BCVM_PREVIEW_UNSUPPORTED: return "Execution stopped: operation unavailable for this target.";
+        case BCVM_PREVIEW_API_VERSION: return "Execution stopped: unsupported Application API.";
+        case BCVM_PREVIEW_OUTPUT_LIMIT: return "Execution stopped: Application output limit reached.";
         case BCVM_PREVIEW_FAULT: return "Execution failed: PrismCC virtual machine error.";
         case BCVM_PREVIEW_EXITED: {
             int32_t code = ide->preview.exit_code;
@@ -747,6 +792,16 @@ static void completion_start(Ide* ide, Document* d) {
     }
     for (uint32_t i = 0U; ide_keywords[i] != 0; i++)
         add_suggestion(ide, ide_keywords[i], ide_length(ide_keywords[i]), "language");
+    if (ide->project.api_version != 0U) {
+#define SUGGEST_API(id, name, arity, argument, result) \
+    if ((id) != APP_API_WRITE || ide->project.target != IDE_TARGET_GUI) \
+        add_suggestion(ide, #name, sizeof(#name) - 1U, "App API v1");
+        PRISM_APPLICATION_CALLS(SUGGEST_API)
+        if (ide->project.target == IDE_TARGET_GUI) {
+            PRISM_GUI_CALLS(SUGGEST_API)
+        } else add_suggestion(ide, "read_key", sizeof("read_key") - 1U, "App API v1");
+#undef SUGGEST_API
+    }
 }
 
 static void complete_index(Ide* ide) {
@@ -791,6 +846,10 @@ static void project_action(Ide* ide, int action) {
     if (action == CLOSE_TAB) close_document(ide, ide->active);
     else if (action == QUIT) terminate(0U);
     else if (action == BUILD || action == RUN) start_build(ide, 0U, action == RUN);
+    else if (action == NEW_PROJECT) {
+        ide->project_type_index = 0U;
+        ide->prompt = PROMPT_PROJECT_TYPE;
+    }
     else if (action == OPEN_RECENT) {
         if (read_recent(ide, ide->input)) project_switch(ide, 0);
         else status(ide, "No readable last project. Use Open and enter a project folder.");
@@ -816,8 +875,8 @@ static void command(Ide* ide, int action) {
                 status(ide, action == RUN ? "Open a project to run." : "Open a project to build.");
                 return;
             }
-            if (action == RUN && ide->project.target != IDE_TARGET_APP) {
-                status(ide, "Run supports APP projects only; PDR drivers must use the console.");
+            if (action == RUN && ide->project.target == IDE_TARGET_PDR) {
+                status(ide, "PDR drivers cannot run in PrismIDE. Use the console.");
                 return;
             }
             if (action == CLOSE_TAB ? dirty(d) : any_dirty(ide)) {
@@ -830,7 +889,7 @@ static void command(Ide* ide, int action) {
                 status(ide, "Could not stop execution.");
             return;
         case SHOW_RUN:
-            if (!ide->have_run) { status(ide, "Run an APP project first."); return; }
+            if (!ide->have_run) { status(ide, "Run a project first."); return; }
             ide->panel = PANEL_RUN;
             ide->focus = TOOLS;
             ide->panel_scroll = UINT32_MAX;
@@ -923,6 +982,17 @@ static void prompt_key(Ide* ide, const GuiEvent* event, char lower) {
     int key = event->key_type;
     if (event->character == 27) { ide->prompt = PROMPT_NONE; status(ide, "Cancelled."); return; }
     switch (ide->prompt) {
+        case PROMPT_PROJECT_TYPE:
+            if (key == KEY_EVENT_UP || key == KEY_EVENT_LEFT)
+                ide->project_type_index = (ide->project_type_index + PROJECT_TYPES - 1U) % PROJECT_TYPES;
+            else if (key == KEY_EVENT_DOWN || key == KEY_EVENT_RIGHT)
+                ide->project_type_index = (ide->project_type_index + 1U) % PROJECT_TYPES;
+            else if (key == KEY_EVENT_ENTER) text_prompt(ide, NEW_PROJECT);
+            else if (lower >= '1' && (uint32_t)(lower - '1') < PROJECT_TYPES) {
+                ide->project_type_index = (uint32_t)(lower - '1');
+                text_prompt(ide, NEW_PROJECT);
+            }
+            break;
         case PROMPT_MENU:
             if (key == KEY_EVENT_UP && ide->menu_index != 0U) ide->menu_index--;
             else if (key == KEY_EVENT_DOWN && ide->menu_index + 1U < COMMANDS) ide->menu_index++;
@@ -1366,7 +1436,8 @@ static uint32_t run_output_line(Ide* ide, uint32_t visual, int draw) {
     }
     if (draw && row == visual) {
         if (ide->preview.truncated) line_text(ide, 1U, ide->columns, "[Output truncated]", ERROR_INK, TOOL_BG);
-        else if (row == 0U) line_text(ide, 1U, ide->columns, "(No program output)", MUTED, TOOL_BG);
+        else if (row == 0U) line_text(ide, 1U, ide->columns, ide->project.target == IDE_TARGET_GUI
+            ? "(GUI projects display results in their own window)" : "(No program output)", MUTED, TOOL_BG);
     }
     return row + (ide->preview.truncated || row == 0U);
 }
@@ -1434,6 +1505,12 @@ static void draw_popup(Ide* ide, uint32_t y) {
                 gui_append(text, "   ", sizeof(text));
                 gui_append(text, commands[choice].key, sizeof(text));
             }
+        } else return;
+    } else if (ide->prompt == PROMPT_PROJECT_TYPE) {
+        if (row == 0U) gui_copy(text, "NEW PROJECT  |  arrows + Enter or 1-4", sizeof(text));
+        else if (row <= PROJECT_TYPES) {
+            gui_copy(text, row - 1U == ide->project_type_index ? "> " : "  ", sizeof(text));
+            gui_append(text, project_types[row - 1U].name, sizeof(text));
         } else return;
     } else if (ide->prompt != PROMPT_NONE) {
         if (row >= 3U) return;
@@ -1635,6 +1712,10 @@ static void file_command(Ide* ide, int action) {
             break;
         case TARGET: case STARTUP: {
             IdeProject project = ide->project;
+            if (action == TARGET && project.api_version != 0U) {
+                status(ide, "Application type is fixed. Use New to choose a different project type.");
+                return;
+            }
             if (action == TARGET) project.target = project.target == IDE_TARGET_APP ? IDE_TARGET_PDR : IDE_TARGET_APP;
             else if (!ide_equal(ide->directory.path, ide->root) || !selected_path(ide, path)
                 || ide->directory.entries[ide->entry].directory || !ide_source(ide_leaf(path))

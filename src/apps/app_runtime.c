@@ -20,7 +20,7 @@ static int string_equals(const char* left, const char* right) {
     return *left == '\0' && *right == '\0';
 }
 
-int app_runtime_run(const uint8_t* image, uint32_t image_size, const char* args) {
+int app_runtime_run(const uint8_t* image, uint32_t image_size, const char* package, const char* args) {
     char app_id[16];
     uint32_t copy_size;
 
@@ -35,7 +35,7 @@ int app_runtime_run(const uint8_t* image, uint32_t image_size, const char* args)
         && image[2] == 'V'
         && image[3] == 'M') {
         DEBUG_LOG("app runtime dispatching BCVM app");
-        return bytecode_vm_run(image, image_size, args);
+        return bytecode_vm_run(image, image_size, package);
     }
 
     copy_size = image_size;

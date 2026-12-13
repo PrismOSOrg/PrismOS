@@ -310,7 +310,7 @@ int app_manager_run_path(const char* app_abs_path, const char* args) {
     entry_size = image.image_size - image.entry_offset;
     DEBUG_LOG("app manager invoking runtime");
     foreground_app_active = 1;
-    result = app_runtime_run(entry, entry_size, args == 0 ? "" : args);
+    result = app_runtime_run(entry, entry_size, app_abs_path, args == 0 ? "" : args);
     foreground_app_active = 0;
     return result;
 }

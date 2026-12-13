@@ -9,8 +9,11 @@ overwriting an existing desktop file. To update or restore it, copy
 
 ## Projects and builds
 
-1. Select **New** and enter a short folder name. PrismIDE creates
-   `/DATA/<folder>` with `MAIN.C` and `PROJECT.PRJ`. **Open** takes the name of
+1. Select **New**, choose **PrismCC APP**, **PrismOS Application**, **PDR**,
+   or **PrismOS GUI Application**, then enter a short folder name.
+   PrismIDE creates `/DATA/<folder>` with a starter `MAIN.C` and
+   `PROJECT.PRJ`. GUI projects also get a `LAYOUT.H` with editable window
+   controls. **Open** takes the name of
    an existing project folder in `/DATA`. **Open last project** remembers the
    most recently opened project across restarts in `/DATA/IDERECNT.DAT`.
 2. In **Files**, select an entry and press Enter, or click it again to open
@@ -23,13 +26,15 @@ overwriting an existing desktop file. To update or restore it, copy
    the result and path; **Problems** shows the first build failure and
    its location when available. Press Enter in Problems to jump to the
    location. Rebuild after editing if a location is marked stale.
-4. Select **Run** (Ctrl+Enter) to compile the current APP project in memory
-   and execute it. Save unsaved buffers when prompted. The **Run** pane
+4. Select **Run** (Ctrl+Enter) to compile the current APP, text Application,
+   or GUI Application in memory and execute it. Save unsaved buffers when
+   prompted. For text projects, the **Run** pane
    shows program output and the exit code or runtime error. When the
    program asks for input, type in that pane. Press Enter to submit text
    or a number; a single-key prompt accepts the key immediately. Use
    **Stop** (Ctrl+Esc) to cancel execution, or **Menu > Show last run** to
-   revisit its output.
+   revisit its output. A GUI project instead opens a live window. Close
+   that window or use Ctrl+Esc to stop it.
 
 The manifest is ASCII, up to 96 bytes, with the following fields in this order
 (LF or CRLF, with an optional final newline). Unknown fields, versions and
@@ -42,11 +47,17 @@ SOURCE=MAIN.C
 TARGET=APP
 ```
 
+For a text Application project, use `TARGET=APPLICATION` with a final
+`API=1` field. For a GUI Application project, use `TARGET=GUI` with
+`API=1`. The `API` field is not valid for legacy APP or PDR projects.
+Unknown API versions are rejected.
+
 `NAME` is a display name; like a project folder name, it is 1-8 characters
 from `A-Z`, `0-9`, `_` and `-`. Filenames use FAT32 8.3 names from the same
 character set. `SOURCE` names one `.C` file at the project root. In Menu,
-**Use selected root .C as startup** and **Switch APP / PDR target** update
-the manifest. Builds use one translation unit, with textual includes inside
+**Use selected root .C as startup** updates the manifest. **Switch APP / PDR
+target** is for legacy projects only; Application projects are a distinct
+type. Builds use one translation unit, with textual includes inside
 the project only, not multi-file linking. There are at most 32 input reads
 (including repeated includes), about 32 KiB of source and includes, and a
 bounded compiler nesting depth.
@@ -55,9 +66,20 @@ bounded compiler nesting depth.
 `PDR` produces `BUILD.PDR` and requires `driver_init`, `driver_poll`,
 `driver_shutdown`, and `main` entry points. See the
 [PrismCC reference](../PRISMCC_COMPILER_FEATURES.md) for language and driver
-details. **Build** asks before replacing either output. **Run** never reads
-or overwrites `BUILD.APP`; it runs newly compiled bytecode. The Run pane
-supports plain text, `read_text()`, `input_int()` and `read_key()`. Output is
+details. **PrismOS Application** produces `PROGRAM.APP`, a text package
+using the [Application API](PRISMOS_APPLICATION_API.md). It can be launched
+from the PrismOS console to use persistent data; storage is unavailable
+in its IDE preview.
+
+**PrismOS GUI Application** produces `WINDOW.APP`, which can be opened
+from File Manager or launched from `/DESKTOP`. See the
+[GUI Application guide](PRISMOS_GUI_APPLICATIONS.md) for layout and event
+handling.
+
+**Build** asks before replacing an output. **Run** does not read or
+overwrite a package; it runs newly compiled bytecode. The Run pane
+supports plain text, `read_text()`, `read_key()` and, for legacy APP
+projects, `input_int()`. Output is
 limited to 4 KiB and execution to 200,000 bytecode instructions. Fullscreen
 graphics, filesystem calls, shell commands, hardware and driver services
 are not available in the text pane. To run a package that needs them, close
@@ -74,7 +96,7 @@ the IDE and launch it at the PrismOS console.
 | Enter / Left / PgUp / PgDn in Files | Open entry / parent folder / previous or next page |
 | Ctrl+Tab / Ctrl+W / Ctrl+Q | Next tab / close tab / exit IDE |
 | Ctrl+S / Ctrl+B | Save active tab / build project |
-| Ctrl+Enter / Ctrl+Esc | Run APP project / stop execution |
+| Ctrl+Enter / Ctrl+Esc | Run text or GUI project / stop execution |
 | Ctrl+L / Ctrl+D | Focus or toggle Output / Problems; arrow keys scroll |
 | Ctrl+F / Ctrl+J / Ctrl+R / Ctrl+G | Find / find next / replace next match / go to line |
 | Ctrl+Space | Lexical completion; arrows select, Enter accepts, Esc dismisses |

@@ -131,7 +131,11 @@ int process_create(const uint8_t* image, uint32_t size, uint32_t entry_offset, u
         if (paging_user_space_map(&process->space, PROCESS_STACK_BASE + i * PAGE_SIZE,
                 (uint32_t)(uintptr_t)process->user_stack + i * PAGE_SIZE, PAGING_FLAG_READ_WRITE) != 0) goto map_failed;
     }
-    while (next_pid == 0U || find_process(next_pid) != 0) next_pid++;
+    for (;;) {
+        if (next_pid >= PROCESS_PID_LIMIT) next_pid = 1U;
+        if (find_process(next_pid) == 0) break;
+        next_pid++;
+    }
     process->info.pid = next_pid++;
     process->info.state = PROCESS_READY;
     process->entry = PROCESS_IMAGE_ADDRESS + entry_offset;

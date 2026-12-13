@@ -7,23 +7,36 @@
 static void manifests(void) {
     const char valid[] = "PRISMIDE 1\r\nNAME=DEMO\r\nSOURCE=START.C\r\nTARGET=PDR";
     IdeProject project;
-    assert(ide_manifest_parse(valid, sizeof(valid) - 1U, &project));
+    assert(ide_manifest_parse(valid, sizeof(valid) - 1U, &project) == IDE_MANIFEST_OK);
     assert(!strcmp(project.name, "DEMO") && !strcmp(project.source, "START.C"));
-    assert(project.target == IDE_TARGET_PDR);
+    assert(project.target == IDE_TARGET_PDR && project.api_version == 0U);
     char saved[IDE_MANIFEST_MAX];
     uint32_t length = ide_manifest_format(saved, &project);
     assert(length == strlen(saved));
     assert(!strcmp(saved, "PRISMIDE 1\nNAME=DEMO\nSOURCE=START.C\nTARGET=PDR\n"));
+    const char application[] = "PRISMIDE 1\nNAME=DEMO\nSOURCE=MAIN.C\nTARGET=APPLICATION\nAPI=1\n";
+    assert(ide_manifest_parse(application, sizeof(application) - 1U, &project) == IDE_MANIFEST_OK);
+    assert(project.target == IDE_TARGET_APPLICATION && project.api_version == 1U);
+    assert(ide_manifest_format(saved, &project) == sizeof(application) - 1U && !strcmp(saved, application));
+    const char newer[] = "PRISMIDE 1\nNAME=DEMO\nSOURCE=MAIN.C\nTARGET=APPLICATION\nAPI=2";
+    assert(ide_manifest_parse(newer, sizeof(newer) - 1U, &project) == IDE_MANIFEST_UNSUPPORTED_API);
+    const char gui[] = "PRISMIDE 1\nNAME=DEMO\nSOURCE=MAIN.C\nTARGET=GUI\nAPI=1\n";
+    assert(ide_manifest_parse(gui, sizeof(gui) - 1U, &project) == IDE_MANIFEST_OK);
+    assert(project.target == IDE_TARGET_GUI && project.api_version == 1U);
+    assert(ide_manifest_format(saved, &project) == sizeof(gui) - 1U && !strcmp(saved, gui));
     const char* invalid[] = {
         "PRISMIDE 2\nNAME=DEMO\nSOURCE=MAIN.C\nTARGET=APP",
         "PRISMIDE 1\nNAME=DEMO\nSOURCE=../MAIN.C\nTARGET=APP",
         "PRISMIDE 1\nNAME=DEMO\nSOURCE=MAIN.H\nTARGET=APP",
         "PRISMIDE 1\nNAME=DEMO\nSOURCE=MAIN.C\nTARGET=GUI",
+        "PRISMIDE 1\nNAME=DEMO\nSOURCE=MAIN.C\nTARGET=APPLICATION",
+        "PRISMIDE 1\nNAME=DEMO\nSOURCE=MAIN.C\nTARGET=APPLICATION\nAPI=1\nEXTRA=1",
+        "PRISMIDE 1\nNAME=DEMO\nSOURCE=MAIN.C\nTARGET=APP\nAPI=1",
         "PRISMIDE 1\nNAME=DEMO\nSOURCE=MAIN.C\nTARGET=PDR\nEXTRA=1",
         "PRISMIDE 1\nNAME=DEMO\nSOURCE=MAIN.C\nTARGET=APP\r"
     };
     for (uint32_t i = 0U; i < sizeof(invalid) / sizeof(invalid[0]); i++)
-        assert(!ide_manifest_parse(invalid[i], strlen(invalid[i]), &project));
+        assert(ide_manifest_parse(invalid[i], strlen(invalid[i]), &project) == IDE_MANIFEST_INVALID);
     const char recent[] = IDE_RECENT_PREFIX "DEMO\n";
     char name[9];
     assert(ide_recent_parse(recent, sizeof(recent) - 1U, name) && !strcmp(name, "DEMO"));

@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "apps/app_format.h"
+#include "apps/application_api.h"
 #include "apps/app_manager.h"
 #include "apps/bytecode_vm.h"
 #include "commands/command.h"
@@ -13,7 +14,12 @@
 
 #define UNEXPECTED() assert(!"preview must not use console or OS I/O")
 
-void app_manager_driver_tick(void) { UNEXPECTED(); }
+static int packaged, have_record, have_directory, reject_replace;
+static char record[1024], console[128];
+static uint32_t record_size, console_size, now_ms, ticks;
+
+uint32_t system_uptime_ms(void) { return now_ms; }
+void app_manager_driver_tick(void) { assert(packaged); ticks++; }
 int app_manager_driver_service_call(uint32_t id, int32_t op, int32_t a, int32_t b) {
     (void)id; (void)op; (void)a; (void)b; UNEXPECTED(); return -1;
 }
@@ -23,10 +29,20 @@ void console_draw_pixel(int x, int y, VGA_Color c) { (void)x; (void)y; (void)c; 
 int console_get_x(void) { UNEXPECTED(); return -1; }
 int console_get_y(void) { UNEXPECTED(); return -1; }
 void console_set_cursor(int x, int y) { (void)x; (void)y; UNEXPECTED(); }
-void console_set_cursor_visible(int yes) { (void)yes; UNEXPECTED(); }
+void console_set_cursor_visible(int yes) { assert(yes && packaged); }
 void console_set_fg_color(VGA_Color c) { (void)c; UNEXPECTED(); }
-void console_write_char(char c) { (void)c; UNEXPECTED(); }
-void console_write_uint(unsigned int n) { (void)n; UNEXPECTED(); }
+void console_write_char(char c) {
+    assert(packaged && console_size + 1U < sizeof(console));
+    console[console_size++] = c;
+    console[console_size] = '\0';
+}
+void console_write(const char* text) { while (*text != '\0') console_write_char(*text++); }
+void console_writeln(const char* text) { console_write(text); console_write_char('\n'); }
+void console_write_uint(unsigned int n) {
+    char text[11];
+    snprintf(text, sizeof(text), "%u", n);
+    console_write(text);
+}
 int keyboard_key_pressed(char c) { (void)c; UNEXPECTED(); return 0; }
 KeyEvent keyboard_read_event(void) { UNEXPECTED(); return (KeyEvent){0}; }
 KeyEvent keyboard_poll_event(void) { UNEXPECTED(); return (KeyEvent){0}; }
@@ -36,7 +52,35 @@ int vfs_read_file(const char* path, char* out, uint32_t capacity, uint32_t* size
 int vfs_write_file(const char* path, const char* text, uint32_t size, int append) {
     (void)path; (void)text; (void)size; (void)append; UNEXPECTED(); return -1;
 }
-int vfs_path_is_dir(const char* path, int* out) { (void)path; (void)out; UNEXPECTED(); return -1; }
+int vfs_path_is_dir(const char* path, int* out) {
+    assert(packaged && !strcmp(path, "/DATA/DEMO/APPDATA"));
+    *out = have_directory;
+    return have_directory ? 0 : -1;
+}
+int vfs_mkdir(const char* path) {
+    assert(packaged && !strcmp(path, "/DATA/DEMO/APPDATA") && !have_directory);
+    have_directory = 1;
+    return 0;
+}
+int vfs_read_file_segment(const char* path, uint32_t offset, char* out,
+    uint32_t capacity, uint32_t* size, uint32_t* total) {
+    assert(packaged && !strcmp(path, "/DATA/DEMO/APPDATA/PROGRAM.DAT") && offset == 0U);
+    if (!have_record) return -1;
+    *total = record_size;
+    *size = record_size < capacity ? record_size : capacity;
+    memcpy(out, record, *size);
+    return 0;
+}
+int vfs_replace_file(const char* path, const char* text, uint32_t size, int overwrite) {
+    assert(packaged && have_directory && !strcmp(path, "/DATA/DEMO/APPDATA/PROGRAM.DAT"));
+    if (have_record && !overwrite) return 1;
+    if (reject_replace) return -1;
+    assert(size <= sizeof(record));
+    memcpy(record, text, size);
+    record_size = size;
+    have_record = 1;
+    return 0;
+}
 void log_write(const char* level, const char* path, int line, const char* message) {
     (void)level; (void)path; (void)line; (void)message;
 }
@@ -45,21 +89,146 @@ static uint8_t image[BCVM_IMAGE_HEADER_SIZE + 64U];
 static uint32_t size;
 static BcvmPreview preview;
 
-static void start(const uint8_t* code, uint32_t length, const char* data, uint32_t data_size) {
+static void make_image(const uint8_t* code, uint32_t length, const char* data, uint32_t data_size,
+    uint8_t version, uint8_t api) {
     assert(BCVM_IMAGE_HEADER_SIZE + length + data_size <= sizeof(image));
     memset(image, 0, sizeof(image));
     memcpy(image, "BCVM", 4U);
-    image[4] = BCVM_VERSION;
+    image[4] = version;
+    image[6] = api;
     image[8] = (uint8_t)length;
     image[12] = (uint8_t)data_size;
     memcpy(image + BCVM_IMAGE_HEADER_SIZE, code, length);
     memcpy(image + BCVM_IMAGE_HEADER_SIZE + length, data, data_size);
     size = BCVM_IMAGE_HEADER_SIZE + length + data_size;
+}
+
+static void start(const uint8_t* code, uint32_t length, const char* data, uint32_t data_size) {
+    make_image(code, length, data, data_size, BCVM_VERSION, 0U);
     bytecode_vm_preview_slice(image, size, &preview, 0, 0);
 }
 
 static void resume(const BcvmPreviewInput* input) {
     bytecode_vm_preview_slice(image, size, &preview, input, 1);
+}
+
+static void applications(void) {
+    const uint8_t timing[] = {BCVM_OP_APPLICATION, APP_API_YIELD, BCVM_OP_POP,
+        BCVM_OP_APPLICATION, APP_API_ELAPSED, BCVM_OP_RET};
+    make_image(timing, sizeof(timing), "", 0U, BCVM_APPLICATION_VERSION, PRISM_APPLICATION_API);
+    now_ms = UINT32_MAX - 9U;
+    bytecode_vm_preview_slice(image, size, &preview, 0, 0);
+    assert(preview.state == BCVM_PREVIEW_RUNNING);
+    now_ms = 20U;
+    resume(0);
+    assert(preview.state == BCVM_PREVIEW_EXITED && preview.exit_code == 30);
+    packaged = 1;
+    assert(bytecode_vm_run(image, size, "/DATA/DEMO/PROGRAM.APP") == 0);
+    assert(ticks == 1U && strstr(console, "exited with code 0") != 0);
+    console_size = 0U;
+    packaged = 0;
+    image[6] = 99U;
+    bytecode_vm_preview_slice(image, size, &preview, 0, 0);
+    assert(preview.state == BCVM_PREVIEW_API_VERSION);
+
+    const uint8_t save[] = {BCVM_OP_PUSH_I32, 3, 0, 0, 0,
+        BCVM_OP_APPLICATION, APP_API_SAVE, BCVM_OP_RET};
+    make_image(save, sizeof(save), "Ada", 3U, BCVM_APPLICATION_VERSION, PRISM_APPLICATION_API);
+    bytecode_vm_preview_slice(image, size, &preview, 0, 0);
+    assert(preview.state == BCVM_PREVIEW_EXITED && preview.exit_code == PRISM_APP_UNAVAILABLE);
+    packaged = 1;
+    assert(bytecode_vm_run(image, size, "/DATA/DEMO/PROGRAM.APP") == 0);
+    assert(have_record && strstr(console, "exited with code 3") != 0);
+    assert(application_data_save("/DATA/DEMO/../PROGRAM.APP", "Bob", 3U) == PRISM_APP_UNAVAILABLE);
+    assert(application_data_save("/DATA/DEMO/PROGRAM.APP", "\x01", 1U) == PRISM_APP_INVALID);
+    assert(application_data_save("/DATA/DEMO/PROGRAM.APP", "", PRISM_APPLICATION_TEXT_MAX + 1U) == PRISM_APP_LIMIT);
+    reject_replace = 1;
+    assert(application_data_save("/DATA/DEMO/PROGRAM.APP", "Bob", 3U) == PRISM_APP_STORAGE_ERROR);
+    reject_replace = 0;
+    const uint8_t load[] = {BCVM_OP_APPLICATION, APP_API_LOAD, BCVM_OP_POP,
+        BCVM_OP_APPLICATION, APP_API_TEXT, BCVM_OP_PRINT_STR_VAL, BCVM_OP_HALT};
+    make_image(load, sizeof(load), "", 0U, BCVM_APPLICATION_VERSION, PRISM_APPLICATION_API);
+    console_size = 0U;
+    assert(bytecode_vm_run(image, size, "/DATA/DEMO/PROGRAM.APP") == 0);
+    assert(!strncmp(console, "Ada\nApplication exited with code 0", 34));
+    memcpy(record, "unrelated", 9U);
+    record_size = 9U;
+    assert(application_data_save("/DATA/DEMO/PROGRAM.APP", "Bob", 3U) == PRISM_APP_STORAGE_ERROR);
+    assert(record_size == 9U && !memcmp(record, "unrelated", record_size));
+
+    const uint8_t raw_file[] = {BCVM_OP_FILE_READ};
+    make_image(raw_file, sizeof(raw_file), "", 0U, BCVM_APPLICATION_VERSION, PRISM_APPLICATION_API);
+    assert(bytecode_vm_run(image, size, "/DATA/DEMO/PROGRAM.APP") == -1);
+    packaged = 0;
+
+    const uint8_t write[] = {BCVM_OP_PUSH_I32, 1, 0, 0, 0,
+        BCVM_OP_APPLICATION, APP_API_WRITE, BCVM_OP_RET};
+    make_image(write, sizeof(write), "\x01", 1U, BCVM_APPLICATION_VERSION, PRISM_APPLICATION_API);
+    bytecode_vm_preview_slice(image, size, &preview, 0, 0);
+    assert(preview.state == BCVM_PREVIEW_EXITED && preview.exit_code == PRISM_APP_INVALID && preview.length == 0U);
+    image[4] = BCVM_VERSION;
+    bytecode_vm_preview_slice(image, size, &preview, 0, 0);
+    assert(preview.state == BCVM_PREVIEW_FAULT);
+
+    const uint8_t flood[] = {BCVM_OP_PRINT_STR, 0, 0, 3, 0, BCVM_OP_JMP, 0, 0, 0, 0};
+    make_image(flood, sizeof(flood), "abc", 3U, BCVM_APPLICATION_VERSION, PRISM_APPLICATION_API);
+    bytecode_vm_preview_slice(image, size, &preview, 0, 0);
+    assert(preview.state == BCVM_PREVIEW_OUTPUT_LIMIT && preview.length == BCVM_PREVIEW_OUTPUT_MAX);
+}
+
+static void gui_applications(void) {
+    const uint8_t code[] = {
+        BCVM_OP_PUSH_I32, 2, 0, 0, 0, BCVM_OP_PUSH_I32, 0, 0, 0, 0,
+        BCVM_OP_APPLICATION, APP_API_GUI_INPUT, BCVM_OP_POP,
+        BCVM_OP_PUSH_I32, 3, 0, 0, 0, BCVM_OP_PUSH_I32, 2, 0, 0, 0,
+        BCVM_OP_APPLICATION, APP_API_GUI_LABEL, BCVM_OP_POP,
+        BCVM_OP_APPLICATION, APP_API_GUI_WAIT, BCVM_OP_POP,
+        BCVM_OP_PUSH_I32, 3, 0, 0, 0, BCVM_OP_PUSH_I32, 2, 0, 0, 0,
+        BCVM_OP_APPLICATION, APP_API_GUI_TEXT, BCVM_OP_APPLICATION, APP_API_GUI_SET, BCVM_OP_POP,
+        BCVM_OP_APPLICATION, APP_API_GUI_WAIT, BCVM_OP_RET
+    };
+    make_image(code, sizeof(code), "Hi", 2U, BCVM_GUI_VERSION, PRISM_APPLICATION_API);
+    assert(bytecode_vm_gui_valid_image(image, size));
+    assert(!bytecode_vm_gui_valid_image(image, size - 1U));
+    ApplicationGui first = {0}, second = {0};
+    bytecode_vm_gui_slice(0U, image, size, 0, &first, 0);
+    bytecode_vm_gui_slice(1U, image, size, 0, &second, 0);
+    assert(first.waiting && second.waiting && first.scene.count == 2U);
+    assert(!strcmp(application_gui_text(&first, 3), "Hi"));
+    const GuiEvent type = {GUI_EVENT_KEY, 0U, KEY_EVENT_CHARACTER, 'Z', KEY_MOD_SHIFT};
+    const GuiEvent enter = {GUI_EVENT_KEY, 0U, KEY_EVENT_ENTER, 0, 0U};
+    assert(application_gui_event(&first, &type) == 0);
+    assert(application_gui_event(&first, &enter) == 0);
+    bytecode_vm_gui_slice(0U, image, size, 0, &first, 1);
+    assert(first.waiting && first.count == 0U && !strcmp(application_gui_text(&first, 3), "Z"));
+    assert(second.waiting && !strcmp(application_gui_text(&second, 3), "Hi"));
+    assert(application_gui_event(&first, &enter) == 0);
+    bytecode_vm_gui_slice(0U, image, size, 0, &first, 1);
+    assert(first.state == BCVM_PREVIEW_EXITED && first.exit_code == 2);
+    bytecode_vm_gui_discard(1U);
+
+    assert(application_gui_set(&second, APP_API_GUI_BUTTON, 2, "duplicate", 9U) == PRISM_APP_INVALID);
+    assert(application_gui_set(&second, APP_API_GUI_BUTTON, 5, "Done", 4U) == 0);
+    const GuiEvent click = {GUI_EVENT_CLICK, 5U, 0, 0, 0U};
+    for (uint32_t i = 0U; i < APP_GUI_EVENTS; i++) assert(application_gui_event(&second, &click) == 0);
+    assert(application_gui_event(&second, &click) != 0);
+    for (uint32_t i = 0U; i < APP_GUI_EVENTS; i++) assert(application_gui_next(&second) == 5);
+    assert(application_gui_next(&second) == 0);
+
+    const uint8_t forged[] = {BCVM_OP_READ_TEXT, BCVM_OP_RET};
+    make_image(forged, sizeof(forged), "", 0U, BCVM_GUI_VERSION, PRISM_APPLICATION_API);
+    first = (ApplicationGui){0};
+    bytecode_vm_gui_slice(0U, image, size, 0, &first, 0);
+    assert(first.state == BCVM_PREVIEW_UNSUPPORTED);
+    bytecode_vm_preview_slice(image, size, &preview, 0, 0);
+    assert(preview.state == BCVM_PREVIEW_UNSUPPORTED);
+
+    const uint8_t loop[] = {BCVM_OP_JMP, 0, 0, 0, 0};
+    make_image(loop, sizeof(loop), "", 0U, BCVM_GUI_VERSION, PRISM_APPLICATION_API);
+    first = (ApplicationGui){0};
+    for (uint32_t i = 0U; i < 100U && first.state == BCVM_PREVIEW_RUNNING; i++)
+        bytecode_vm_gui_slice(0U, image, size, 0, &first, i != 0U);
+    assert(first.state == BCVM_PREVIEW_STEP_LIMIT);
 }
 
 int main(void) {
@@ -89,5 +258,7 @@ int main(void) {
         && preview.length == BCVM_PREVIEW_OUTPUT_MAX && preview.output[preview.length] == '\0');
     for (uint32_t i = 0U; preview.state == BCVM_PREVIEW_RUNNING && i < 100U; i++) resume(0);
     assert(preview.state == BCVM_PREVIEW_STEP_LIMIT);
+    applications();
+    gui_applications();
     puts("PrismCC preview tests passed");
 }

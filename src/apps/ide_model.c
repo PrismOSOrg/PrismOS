@@ -1,4 +1,5 @@
 #include "apps/ide_model.h"
+#include "apps/application_api.h"
 
 const char* const ide_keywords[] = {
     "int", "int8", "int16", "int32", "uint8", "uint16", "uint32", "char",
@@ -6,6 +7,53 @@ const char* const ide_keywords[] = {
     "while", "for", "main", "print", "print_int", "print_char", "print_color",
     "read_text", "file_read", "file_write", "file_append", "file_exists", 0
 };
+
+const char ide_application_starter[] =
+    "// PrismOS Application API v1 (text application)\n"
+    "int main() {\n"
+    "    app_write(\"Your name: \");\n"
+    "    string name = read_text();\n"
+    "    if (string_len(name) == 0) {\n"
+    "        app_write(\"No name entered.\\n\");\n"
+    "        return 1;\n"
+    "    }\n"
+    "    app_write(\"Hello, \");\n"
+    "    app_write(name);\n"
+    "    app_write(\"!\\n\");\n"
+    "    return 0;\n"
+    "}\n";
+
+const char ide_gui_layout[] =
+    "// Controls are stacked top to bottom. IDs connect them to MAIN.C.\n"
+    "void build_ui() {\n"
+    "    gui_title(\"Name Badge\");\n"
+    "    gui_label(1, \"Enter a name for your badge:\");\n"
+    "    gui_input(2, \"\");\n"
+    "    gui_button(3, \"Make badge\");\n"
+    "    gui_label(4, \"Badge not set yet.\");\n"
+    "    gui_button(5, \"Close\");\n"
+    "}\n";
+
+const char ide_gui_starter[] =
+    "#include \"" IDE_GUI_LAYOUT "\"\n"
+    "\n"
+    "int main() {\n"
+    "    build_ui();\n"
+    "    while (1) {\n"
+    "        int id = gui_wait();\n"
+    "        if (id == 5) { return 0; }\n"
+    "        if (id == 2) { id = 3; }\n"
+    "        if (id == 3) {\n"
+    "            string name = gui_text(2);\n"
+    "            if (string_len(name) == 0) {\n"
+    "                gui_set_text(4, \"Type a name first.\");\n"
+    "            } else {\n"
+    "                gui_set_text(4, name);\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    return 0;\n"
+    "}\n";
 
 uint32_t ide_length(const char* text) {
     uint32_t n = 0U;
@@ -103,8 +151,8 @@ static int manifest_value(const char* text, uint32_t size, uint32_t* pos,
 }
 
 int ide_manifest_parse(const char* text, uint32_t size, IdeProject* project) {
-    IdeProject parsed = {{0}, {0}, 0U};
-    char version[2], target[4];
+    IdeProject parsed = {0};
+    char version[2], target[12], api[11];
     uint32_t pos = 0U;
     if (size > IDE_MANIFEST_MAX
         || !manifest_value(text, size, &pos, "PRISMIDE ", version, sizeof(version))
@@ -113,17 +161,37 @@ int ide_manifest_parse(const char* text, uint32_t size, IdeProject* project) {
         || !ide_name(parsed.name, 1)
         || !manifest_value(text, size, &pos, "SOURCE=", parsed.source, sizeof(parsed.source))
         || !ide_source(parsed.source) || parsed.source[ide_length(parsed.source) - 1U] != 'C'
-        || !manifest_value(text, size, &pos, "TARGET=", target, sizeof(target))
-        || pos != size) return 0;
+        || !manifest_value(text, size, &pos, "TARGET=", target, sizeof(target)))
+        return IDE_MANIFEST_INVALID;
     if (ide_equal(target, "PDR")) parsed.target = IDE_TARGET_PDR;
-    else if (!ide_equal(target, "APP")) return 0;
+    else if (ide_equal(target, "APPLICATION") || ide_equal(target, "GUI")) {
+        if (!manifest_value(text, size, &pos, "API=", api, sizeof(api))
+            || pos != size || api[0] == '\0') return IDE_MANIFEST_INVALID;
+        for (uint32_t i = 0U; api[i] != '\0'; i++)
+            if (!digit(api[i])) return IDE_MANIFEST_INVALID;
+        if (!ide_equal(api, PRISM_APPLICATION_API_TEXT)) return IDE_MANIFEST_UNSUPPORTED_API;
+        parsed.target = ide_equal(target, "GUI") ? IDE_TARGET_GUI : IDE_TARGET_APPLICATION;
+        parsed.api_version = PRISM_APPLICATION_API;
+    } else if (!ide_equal(target, "APP")) return IDE_MANIFEST_INVALID;
+    if (pos != size) return IDE_MANIFEST_INVALID;
     *project = parsed;
-    return 1;
+    return IDE_MANIFEST_OK;
 }
 
 uint32_t ide_manifest_format(char out[IDE_MANIFEST_MAX], const IdeProject* project) {
+    const char* target;
+    switch (project->target) {
+        case IDE_TARGET_APP: target = "APP\n"; break;
+        case IDE_TARGET_PDR: target = "PDR\n"; break;
+        case IDE_TARGET_APPLICATION: target = "APPLICATION\nAPI=" PRISM_APPLICATION_API_TEXT "\n"; break;
+        case IDE_TARGET_GUI: target = "GUI\nAPI=" PRISM_APPLICATION_API_TEXT "\n"; break;
+        default: return 0U;
+    }
+    if (project->api_version != (project->target == IDE_TARGET_APPLICATION
+        || project->target == IDE_TARGET_GUI ? PRISM_APPLICATION_API : 0U))
+        return 0U;
     const char* fields[] = {"PRISMIDE 1\nNAME=", project->name, "\nSOURCE=", project->source,
-        "\nTARGET=", project->target == IDE_TARGET_PDR ? "PDR\n" : "APP\n"};
+        "\nTARGET=", target};
     uint32_t n = 0U;
     for (uint32_t i = 0U; i < sizeof(fields) / sizeof(fields[0]); i++) {
         for (const char* p = fields[i]; *p != '\0'; p++) {

@@ -1,6 +1,7 @@
 #include "apps/bytecode_vm.h"
 
 #include "apps/app_format.h"
+#include "apps/application_api.h"
 #include "apps/app_manager.h"
 #include "apps/user_driver_vm.h"
 #include "debug/log.h"
@@ -8,6 +9,7 @@
 #include "drivers/driver_api.h"
 #include "filesystem/vfs.h"
 #include "input/keyboard.h"
+#include "interrupts/interrupts.h"
 #include "commands/command.h"
 
 #define BCVM_STACK_MAX 256U
@@ -49,6 +51,9 @@ typedef struct {
     uint32_t call_depth;
     uint32_t steps;
     uint32_t entry_offset;
+    uint32_t started_ms, output_remaining, data_calls;
+    uint16_t data_length;
+    uint8_t application, output_limit;
     int32_t return_value;
     uint8_t stop_requested;
     const uint8_t* image;
@@ -58,6 +63,7 @@ typedef struct {
 
 static BytecodeVmContext app_vm_context;
 static BytecodeVmContext preview_vm_context;
+static BytecodeVmContext gui_vm_contexts[APP_GUI_SLOTS];
 static BytecodeVmContext* active_vm_context;
 
 #define vm_input_buffer (active_vm_context->input_buffer)
@@ -311,6 +317,13 @@ static int32_t read_i32le(const uint8_t* source) {
 }
 
 static void vm_put(BcvmPreview* preview, char c) {
+    if (active_vm_context->application) {
+        if (active_vm_context->output_remaining == 0U) {
+            active_vm_context->output_limit = 1U;
+            return;
+        }
+        active_vm_context->output_remaining--;
+    }
     if (preview == 0) {
         console_write_char(c);
     } else if (preview->length < BCVM_PREVIEW_OUTPUT_MAX) {
@@ -326,12 +339,12 @@ static void vm_put(BcvmPreview* preview, char c) {
 static void vm_write(BcvmPreview* preview, const char* text, uint32_t length) {
     for (uint32_t i = 0U; i < length; i++) {
         vm_put(preview, text[i]);
-        if (preview != 0 && preview->truncated) break;
+        if (active_vm_context->output_limit || (preview != 0 && preview->truncated)) break;
     }
 }
 
 static void vm_write_uint(BcvmPreview* preview, uint32_t value) {
-    if (preview == 0) {
+    if (preview == 0 && !active_vm_context->application) {
         console_write_uint(value);
     } else {
         char digits[10];
@@ -492,6 +505,7 @@ static int vm_read_text(uint32_t* out_descriptor) {
     while (1) {
         KeyEvent event = keyboard_read_event();
 
+        if (active_vm_context->application && vm_event_requests_quit(event)) return 1;
         if (event.type == KEY_EVENT_ENTER) {
             console_write_char('\n');
             vm_input_buffer[vm_input_length] = '\0';
@@ -521,9 +535,11 @@ static int vm_read_text(uint32_t* out_descriptor) {
     }
 }
 
+enum { BCVM_HEADER_OK, BCVM_HEADER_INVALID, BCVM_HEADER_UNSUPPORTED };
+
 static int vm_read_header(const uint8_t* image, uint32_t image_size, bcvm_image_header_t* out_header) {
     if (image == 0 || out_header == 0 || image_size < BCVM_IMAGE_HEADER_SIZE) {
-        return -1;
+        return BCVM_HEADER_INVALID;
     }
 
     out_header->magic = read_u32le(&image[0]);
@@ -533,30 +549,98 @@ static int vm_read_header(const uint8_t* image, uint32_t image_size, bcvm_image_
     out_header->data_size = read_u32le(&image[12]);
     out_header->entry_offset = read_u32le(&image[16]);
 
-    if (out_header->magic != BCVM_MAGIC
-        || out_header->version < BCVM_MIN_COMPATIBLE_VERSION
-        || out_header->version > BCVM_VERSION) {
-        return -1;
+    if (out_header->magic != BCVM_MAGIC || out_header->version < BCVM_MIN_COMPATIBLE_VERSION) {
+        return BCVM_HEADER_INVALID;
+    }
+    if (out_header->version > BCVM_GUI_VERSION
+        || (out_header->version >= BCVM_APPLICATION_VERSION && out_header->reserved != PRISM_APPLICATION_API)) {
+        return BCVM_HEADER_UNSUPPORTED;
     }
 
     if (out_header->code_size > (image_size - BCVM_IMAGE_HEADER_SIZE)) {
-        return -1;
+        return BCVM_HEADER_INVALID;
     }
 
     if (out_header->data_size > (image_size - BCVM_IMAGE_HEADER_SIZE - out_header->code_size)) {
-        return -1;
+        return BCVM_HEADER_INVALID;
     }
 
     if (out_header->entry_offset >= out_header->code_size) {
-        return -1;
+        return BCVM_HEADER_INVALID;
     }
 
-    return 0;
+    return BCVM_HEADER_OK;
+}
+
+int bytecode_vm_gui_valid_image(const uint8_t* image, uint32_t size) {
+    bcvm_image_header_t header;
+    return vm_read_header(image, size, &header) == BCVM_HEADER_OK
+        && header.version == BCVM_GUI_VERSION && header.code_size <= BCVM_CODE_MAX
+        && header.data_size <= BCVM_DATA_MAX
+        && size == BCVM_IMAGE_HEADER_SIZE + header.code_size + header.data_size;
+}
+
+#define APPLICATION_ARITY(id, name, arity, arguments, result) [id] = arity,
+static const uint8_t application_arities[] = {
+    PRISM_APPLICATION_CALLS(APPLICATION_ARITY)
+    PRISM_GUI_CALLS(APPLICATION_ARITY)
+};
+#undef APPLICATION_ARITY
+
+static int console_opcode(uint8_t operation) {
+    switch (operation) {
+        case BCVM_OP_PRINT_STR: case BCVM_OP_PRINT_INT: case BCVM_OP_PRINT_NL:
+        case BCVM_OP_PRINT_COLOR_STR: case BCVM_OP_PRINT_STR_VAL: case BCVM_OP_PRINT_COLOR_STR_VAL:
+        case BCVM_OP_PRINT_CHAR: case BCVM_OP_PRINT_FLOAT: case BCVM_OP_PRINT_INPUT:
+        case BCVM_OP_INPUT_LEN: case BCVM_OP_INPUT_EQ: case BCVM_OP_READ_INT:
+        case BCVM_OP_READ_TEXT: case BCVM_OP_APP_READ_KEY:
+            return 1;
+        default: return 0;
+    }
+}
+
+static int32_t vm_application_call(uint8_t operation, int32_t argument, const uint8_t* data,
+    const bcvm_image_header_t* header, const char* package, BcvmPreview* preview, int console) {
+    BytecodeVmContext* context = active_vm_context;
+    const char* text;
+    uint16_t length;
+    switch (operation) {
+        case APP_API_VERSION: return PRISM_APPLICATION_API;
+        case APP_API_YIELD:
+            if (console) app_manager_driver_tick();
+            return 0;
+        case APP_API_ELAPSED: return (int32_t)((system_uptime_ms() - context->started_ms) & INT32_MAX);
+        case APP_API_WRITE:
+            if (vm_resolve_string_descriptor((uint32_t)argument, data, header, &text, &length) != 0)
+                return PRISM_APP_INVALID;
+            if (length > PRISM_APPLICATION_TEXT_MAX || length > context->output_remaining)
+                return PRISM_APP_LIMIT;
+            if (!application_text_valid(text, length)) return PRISM_APP_INVALID;
+            vm_write(preview, text, length);
+            return length;
+        case APP_API_LOAD: {
+            context->data_length = 0U;
+            if (package == 0) return PRISM_APP_UNAVAILABLE;
+            if (context->data_calls == PRISM_APPLICATION_DATA_CALLS) return PRISM_APP_LIMIT;
+            context->data_calls++;
+            int32_t loaded = application_data_load(package, vm_file_text_buffer);
+            if (loaded >= 0) context->data_length = (uint16_t)loaded;
+            return loaded;
+        }
+        case APP_API_SAVE:
+            if (package == 0) return PRISM_APP_UNAVAILABLE;
+            if (vm_resolve_string_descriptor((uint32_t)argument, data, header, &text, &length) != 0)
+                return PRISM_APP_INVALID;
+            if (context->data_calls == PRISM_APPLICATION_DATA_CALLS) return PRISM_APP_LIMIT;
+            context->data_calls++;
+            return application_data_save(package, text, length);
+        default: return PRISM_APP_INVALID;
+    }
 }
 
 static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
-    const char* args, BytecodeVmContext* context, uint32_t entry_offset,
-    int resume, BcvmPreview* preview, const BcvmPreviewInput* input) {
+    const char* package, BytecodeVmContext* context, uint32_t entry_offset,
+    int resume, BcvmPreview* preview, const BcvmPreviewInput* input, ApplicationGui* gui) {
     bcvm_image_header_t header;
     const uint8_t* code;
     const uint8_t* data;
@@ -569,15 +653,29 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
     uint32_t steps;
     uint32_t slice_steps = 0U;
     int fullscreen_enabled = 0;
+    int console = preview == 0 && gui == 0;
+    uint32_t* state = gui != 0 ? &gui->state : preview != 0 ? &preview->state : 0;
 
-    (void)args;
     active_vm_context = context;
     stack = vm_stack;
     locals = vm_locals;
     call_return_pc = vm_call_return_pc;
 
-    if (vm_read_header(image, image_size, &header) != 0) {
+    int header_status = vm_read_header(image, image_size, &header);
+    if (header_status == BCVM_HEADER_UNSUPPORTED) {
+        ERROR_LOG("BCVM unsupported image or Application API version");
+        if (state != 0) *state = BCVM_PREVIEW_API_VERSION;
+        else console_writeln("Unsupported bytecode or Application API version.");
+        return -1;
+    }
+    if (header_status != BCVM_HEADER_OK) {
         ERROR_LOG("BCVM invalid image header");
+        return -1;
+    }
+    if ((header.version == BCVM_GUI_VERSION) != (gui != 0)) {
+        ERROR_LOG("BCVM GUI image requires desktop execution");
+        if (state != 0) *state = BCVM_PREVIEW_UNSUPPORTED;
+        else console_writeln("Launch GUI Applications from the desktop.");
         return -1;
     }
 
@@ -616,6 +714,11 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
         call_depth = 0U;
         pc = entry_offset;
         steps = 0U;
+        context->application = header.version >= BCVM_APPLICATION_VERSION;
+        if (context->application) context->started_ms = system_uptime_ms();
+        context->output_remaining = BCVM_PREVIEW_OUTPUT_MAX;
+        context->output_limit = 0U;
+        context->data_calls = context->data_length = 0U;
         context->return_value = 0;
         context->stop_requested = 0U;
 
@@ -656,12 +759,14 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
     }
 
     while (pc < header.code_size) {
-        if (preview != 0 && slice_steps++ == BCVM_PREVIEW_SLICE_STEPS) goto pause;
+        if (context->output_limit) goto output_limit;
+        if (!console && slice_steps++ == BCVM_PREVIEW_SLICE_STEPS) goto pause;
         uint8_t opcode = code[pc++];
         steps++;
 
         if (!fullscreen_enabled && steps >= BCVM_MAX_STEPS) {
-            if (preview != 0) preview->state = BCVM_PREVIEW_STEP_LIMIT;
+            if (state != 0) *state = BCVM_PREVIEW_STEP_LIMIT;
+            else if (context->application) console_writeln("Application instruction limit reached.");
             break;
         }
 
@@ -675,16 +780,19 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
             return 0;
         }
 
+        if (((preview != 0 || context->application) && bcvm_restricted_opcode(opcode))
+            || (gui != 0 && console_opcode(opcode))) {
+            if (state != 0) *state = BCVM_PREVIEW_UNSUPPORTED;
+            ERROR_LOG("BCVM operation not allowed in restricted execution");
+            return -1;
+        }
+        if (context->application && (opcode == BCVM_OP_READ_INT || opcode == BCVM_OP_APP_SHOULD_QUIT)) {
+            ERROR_LOG("BCVM operation not available to Applications");
+            if (state != 0) *state = BCVM_PREVIEW_UNSUPPORTED;
+            return -1;
+        }
         if (preview != 0) {
             switch (opcode) {
-                case BCVM_OP_SYSTEM:
-                case BCVM_OP_FILE_READ: case BCVM_OP_FILE_WRITE:
-                case BCVM_OP_FILE_APPEND: case BCVM_OP_FILE_EXISTS:
-                case BCVM_OP_SET_FULLSCREEN: case BCVM_OP_DRAW_PIXEL:
-                case BCVM_OP_APP_WAIT_KEY_RELEASE:
-                case BCVM_OP_DRIVER_SERVICE_CALL: case BCVM_OP_DRIVER_SERVICE_FIND:
-                    preview->state = BCVM_PREVIEW_UNSUPPORTED;
-                    return -1;
                 case BCVM_OP_READ_INT: case BCVM_OP_READ_TEXT: case BCVM_OP_APP_READ_KEY:
                     if (input == 0) {
                         preview->state = opcode == BCVM_OP_READ_INT ? BCVM_PREVIEW_INTEGER
@@ -699,6 +807,70 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
         }
 
         switch (opcode) {
+            case BCVM_OP_APPLICATION: {
+                if (!context->application || pc >= header.code_size) {
+                    ERROR_LOG("BCVM invalid Application opcode");
+                    return -1;
+                }
+                uint8_t operation = code[pc++];
+                if (operation >= APP_API_CALL_COUNT || (gui == 0 && operation >= APP_API_GUI_TITLE)
+                    || (gui != 0 && operation == APP_API_WRITE)) {
+                    if (state != 0) *state = BCVM_PREVIEW_UNSUPPORTED;
+                    ERROR_LOG("BCVM invalid Application operation for target");
+                    return -1;
+                }
+                uint32_t arity = application_arities[operation];
+                if (sp < arity || (arity == 0U && sp >= BCVM_STACK_MAX)) {
+                    ERROR_LOG("BCVM Application call stack fault");
+                    return -1;
+                }
+                sp -= arity;
+                if (operation == APP_API_GUI_WAIT) {
+                    int32_t event = application_gui_next(gui);
+                    if (event == 0) {
+                        gui->waiting = 1U;
+                        pc -= 2U;
+                        steps--;
+                        goto pause;
+                    }
+                    steps = 0U;
+                    stack[sp++] = event;
+                } else if (operation == APP_API_GUI_TEXT || operation == APP_API_TEXT) {
+                    uint32_t descriptor;
+                    const char* text = operation == APP_API_TEXT ? vm_file_text_buffer
+                        : application_gui_text(gui, stack[sp]);
+                    if (text == 0) {
+                        ERROR_LOG("BCVM gui_text called with an unknown control ID");
+                        return -1;
+                    }
+                    uint16_t length = context->data_length;
+                    if (operation == APP_API_GUI_TEXT) {
+                        length = 0U;
+                        while (text[length] != '\0') length++;
+                    }
+                    if (vm_store_heap_string(text, length, &descriptor) != 0) {
+                        ERROR_LOG("BCVM cannot copy Application text");
+                        return -1;
+                    }
+                    stack[sp++] = (int32_t)descriptor;
+                } else if (operation >= APP_API_GUI_TITLE) {
+                    const char* text;
+                    uint16_t length;
+                    int32_t result = PRISM_APP_INVALID;
+                    if (vm_resolve_string_descriptor((uint32_t)stack[sp + arity - 1U],
+                        data, &header, &text, &length) == 0)
+                        result = application_gui_set(gui, operation, arity == 2U ? stack[sp] : 0,
+                            text, length);
+                    stack[sp++] = result;
+                } else {
+                    int32_t argument = arity != 0U ? stack[sp] : 0;
+                    stack[sp++] = vm_application_call(operation, argument, data, &header, package,
+                        preview, console);
+                }
+                if ((!console && operation == APP_API_YIELD)
+                    || (gui != 0 && (operation == APP_API_LOAD || operation == APP_API_SAVE))) goto pause;
+                break;
+            }
             case BCVM_OP_PUSH_I32: {
                 if (pc + 4U > header.code_size || sp >= BCVM_STACK_MAX) {
                     ERROR_LOG("BCVM PUSH_I32 fault");
@@ -1134,7 +1306,8 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                 }
 
                 if (preview == 0) {
-                    if (vm_read_text(&descriptor) != 0) return -1;
+                    int result = vm_read_text(&descriptor);
+                    if (result != 0) return result == 1 ? 2 : -1;
                 } else {
                     vm_input_length = (uint16_t)input->length;
                     for (uint32_t i = 0U; i < input->length; i++) vm_input_buffer[i] = input->data[i];
@@ -1442,8 +1615,10 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                 do {
                     event = keyboard_read_event();
                 } while (event.type == KEY_EVENT_NONE);
+                if (context->application && vm_event_requests_quit(event)) return 2;
                 if (event.type == KEY_EVENT_CHARACTER) {
-                    stack[sp++] = (unsigned char)event.character;
+                    stack[sp++] = context->application && (event.character < ' ' || event.character > '~')
+                        ? -1 : (unsigned char)event.character;
                 } else if (event.type == KEY_EVENT_ENTER) {
                     stack[sp++] = '\n';
                 } else if (event.type == KEY_EVENT_BACKSPACE) {
@@ -1489,7 +1664,7 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                 break;
             }
             case BCVM_OP_APP_EXIT:
-                if (preview == 0) console_set_cursor_visible(1);
+                if (console) console_set_cursor_visible(1);
                 DEBUG_LOG("BCVM app exit requested");
                 return 0;
             case BCVM_OP_DRAW_PIXEL: {
@@ -1564,7 +1739,7 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
 
                 if (call_depth == 0U) {
                     context->return_value = stack[sp - 1U];
-                    if (preview == 0) console_set_cursor_visible(1);
+                    if (console) console_set_cursor_visible(1);
                     DEBUG_LOG("BCVM finished");
                     return 0;
                 }
@@ -1581,7 +1756,7 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                 break;
             case BCVM_OP_HALT:
                 context->return_value = 0;
-                if (preview == 0) console_set_cursor_visible(1);
+                if (console) console_set_cursor_visible(1);
                 DEBUG_LOG("BCVM finished");
                 return 0;
             default:
@@ -1590,7 +1765,13 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
         }
     }
 
+    if (context->output_limit) goto output_limit;
     ERROR_LOG("BCVM execution aborted");
+    return -1;
+
+output_limit:
+    if (state != 0) *state = BCVM_PREVIEW_OUTPUT_LIMIT;
+    else console_writeln("\nApplication output limit reached.");
     return -1;
 
 pause:
@@ -1601,16 +1782,36 @@ pause:
     return 1;
 }
 
-int bytecode_vm_run(const uint8_t* image, uint32_t image_size, const char* args)
+int bytecode_vm_run(const uint8_t* image, uint32_t image_size, const char* package)
 {
-    return bytecode_vm_run_context(image, image_size, args,
-        &app_vm_context, 0xFFFFFFFFU, 0, 0, 0);
+    int result = bytecode_vm_run_context(image, image_size, package,
+        &app_vm_context, 0xFFFFFFFFU, 0, 0, 0, 0);
+    app_vm_context.active_call = 0U;
+    app_vm_context.image = 0;
+    if (result == 2) {
+        console_writeln("\nApplication cancelled.");
+        return 0;
+    }
+    if (result == 0 && app_vm_context.application) {
+        console_write("\nApplication exited with code ");
+        int32_t code = app_vm_context.return_value;
+        if (code < 0) console_write_char('-');
+        console_write_uint(code < 0 ? 0U - (uint32_t)code : (uint32_t)code);
+        console_write_char('\n');
+    }
+    return result;
+}
+
+void bytecode_vm_preview_discard(void) {
+    preview_vm_context.active_call = 0U;
+    preview_vm_context.image = 0;
 }
 
 void bytecode_vm_preview_slice(const uint8_t* image, uint32_t image_size,
     BcvmPreview* preview, const BcvmPreviewInput* input, int resume) {
     if (input != 0 && (!resume || !bytecode_vm_preview_input_valid(preview->state, input))) {
         preview->state = BCVM_PREVIEW_FAULT;
+        bytecode_vm_preview_discard();
         return;
     }
     preview->state = BCVM_PREVIEW_RUNNING;
@@ -1620,13 +1821,40 @@ void bytecode_vm_preview_slice(const uint8_t* image, uint32_t image_size,
         preview->output[0] = '\0';
     }
     int result = bytecode_vm_run_context(image, image_size, 0, &preview_vm_context,
-        UINT32_MAX, resume, preview, input);
+        UINT32_MAX, resume, preview, input, 0);
     if (result == 0) {
         preview->state = BCVM_PREVIEW_EXITED;
         preview->exit_code = preview_vm_context.return_value;
     } else if (result < 0 && preview->state == BCVM_PREVIEW_RUNNING) {
         preview->state = BCVM_PREVIEW_FAULT;
     }
+    if (result != 1) bytecode_vm_preview_discard();
+}
+
+void bytecode_vm_gui_discard(uint32_t slot) {
+    if (slot >= APP_GUI_SLOTS) return;
+    gui_vm_contexts[slot].active_call = 0U;
+    gui_vm_contexts[slot].image = 0;
+}
+
+void bytecode_vm_gui_slice(uint32_t slot, const uint8_t* image, uint32_t size, const char* package,
+    ApplicationGui* gui, int resume) {
+    if (slot >= APP_GUI_SLOTS) {
+        ERROR_LOG("BCVM invalid GUI runtime slot");
+        gui->state = BCVM_PREVIEW_FAULT;
+        return;
+    }
+    if (gui->state != BCVM_PREVIEW_RUNNING || (gui->waiting && gui->count == 0U)) return;
+    gui->waiting = 0U;
+    BytecodeVmContext* context = &gui_vm_contexts[slot];
+    int result = bytecode_vm_run_context(image, size, package, context, UINT32_MAX, resume, 0, 0, gui);
+    if (result == 0) {
+        gui->state = BCVM_PREVIEW_EXITED;
+        gui->exit_code = context->return_value;
+    } else if (result < 0 && gui->state == BCVM_PREVIEW_RUNNING) {
+        gui->state = BCVM_PREVIEW_FAULT;
+    }
+    if (result != 1) bytecode_vm_gui_discard(slot);
 }
 
 int bytecode_vm_driver_slice(const uint8_t* image, uint32_t image_size,

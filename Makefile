@@ -143,6 +143,8 @@ $(BUILD)/app_loader.o \
 $(BUILD)/desktop_install.o \
 $(BUILD)/app_runtime.o \
 $(BUILD)/bytecode_vm.o \
+$(BUILD)/application_data.o \
+$(BUILD)/application_gui.o \
 $(BUILD)/gui_desktop.o \
 $(BUILD)/ide_model.o \
 $(BUILD)/gui_cells.o \
@@ -250,10 +252,17 @@ $(BUILD)/process.o $(BUILD)/filesystem_service.o: src/filesystem/volume_context.
 	src/filesystem/fat32/fat32.h src/filesystem/partition_manager.h
 $(BUILD)/gui_desktop.o $(BUILD)/gui_cells.o $(BUILD)/gui_bitmap.o: src/apps/gui_protocol.h src/apps/gui_cells.h src/apps/gui_bitmap.h
 $(BUILD)/gui_desktop.o: src/apps/ide_model.h src/apps/prismcc_runtime.h src/input/keyboard.h
-$(BUILD)/gui_desktop.o $(BUILD)/bytecode_vm.o: src/apps/bytecode_vm.h src/apps/bytecode_preview.h
+$(BUILD)/gui_desktop.o $(BUILD)/bytecode_vm.o: src/apps/bytecode_vm.h src/apps/bytecode_preview.h src/apps/app_format.h
+$(BUILD)/gui_desktop.o: src/platform/process.h
+$(BUILD)/gui_desktop.o $(BUILD)/bytecode_vm.o $(BUILD)/application_gui.o: src/apps/application_gui.h src/apps/gui_protocol.h
 $(BUILD)/gui_ide.o: src/apps/bytecode_preview.h
 $(BUILD)/ide_model.o $(BUILD)/gui_ide.o: src/apps/ide_model.h src/apps/gui_protocol.h
 $(BUILD)/prismcc_runtime.o: src/apps/prismcc_runtime.h src/filesystem/vfs.h
+$(BUILD)/prismcc_runtime.o $(BUILD)/bytecode_vm.o $(BUILD)/user_driver_vm.o: src/apps/app_format.h
+$(BUILD)/prismcc_runtime.o $(BUILD)/bytecode_vm.o $(BUILD)/application_data.o $(BUILD)/application_gui.o $(BUILD)/ide_model.o $(BUILD)/gui_ide.o: src/apps/application_api.h
+$(BUILD)/application_gui.o: src/input/keyboard.h
+$(BUILD)/application_data.o: src/filesystem/vfs.h
+$(BUILD)/app_runtime.o $(BUILD)/app_manager.o: src/apps/app_runtime.h
 $(BUILD)/keyboard.o: src/input/keyboard.h
 $(BUILD)/gui_desktop.o $(BUILD)/bmp.o: src/apps/bmp.h
 $(BUILD)/app_manager.o $(BUILD)/terminal_session_service.o: src/apps/app_format.h
@@ -331,20 +340,20 @@ $(BUILD)/ttf_font_test: tests/ttf_font_test.c src/display/ttf_font.c src/display
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/ttf_font_test.c src/display/ttf_font.c -o $@
 
 HOST_CC ?= cc
-$(BUILD)/prismcc_diagnostic_test: tests/prismcc_diagnostic_test.c src/apps/prismcc_runtime.c src/apps/prismcc_runtime.h | $(BUILD)
-	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/prismcc_diagnostic_test.c src/apps/prismcc_runtime.c -o $@
+$(BUILD)/prismcc_diagnostic_test: tests/prismcc_diagnostic_test.c src/apps/prismcc_runtime.c src/apps/ide_model.c src/apps/prismcc_runtime.h src/apps/app_format.h src/apps/application_api.h src/apps/ide_model.h src/apps/gui_protocol.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc $(filter %.c,$^) -o $@
 
 test-prismcc-diagnostic: $(BUILD)/prismcc_diagnostic_test
 	$(BUILD)/prismcc_diagnostic_test
 
 .PHONY: test-ide test-fat32-replace test-bytecode-preview
-$(BUILD)/bytecode_preview_test: tests/bytecode_preview_test.c src/apps/bytecode_vm.c src/apps/bytecode_vm.h src/apps/bytecode_preview.h src/apps/app_format.h | $(BUILD)
-	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Isrc tests/bytecode_preview_test.c src/apps/bytecode_vm.c -Wl,--gc-sections -o $@
+$(BUILD)/bytecode_preview_test: tests/bytecode_preview_test.c src/apps/bytecode_vm.c src/apps/application_data.c src/apps/application_gui.c src/apps/application_api.h src/apps/application_gui.h src/apps/gui_protocol.h src/apps/bytecode_vm.h src/apps/bytecode_preview.h src/apps/app_format.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Isrc $(filter %.c,$^) -Wl,--gc-sections -o $@
 
 test-bytecode-preview: $(BUILD)/bytecode_preview_test
 	$(BUILD)/bytecode_preview_test
 
-$(BUILD)/ide_model_test: tests/ide_model_test.c src/apps/ide_model.c src/apps/ide_model.h src/apps/gui_protocol.h | $(BUILD)
+$(BUILD)/ide_model_test: tests/ide_model_test.c src/apps/ide_model.c src/apps/ide_model.h src/apps/gui_protocol.h src/apps/application_api.h | $(BUILD)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/ide_model_test.c src/apps/ide_model.c -o $@
 
 test-ide: $(BUILD)/ide_model_test

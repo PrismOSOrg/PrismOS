@@ -20,9 +20,9 @@ enum {
     PRISMCC_PROJECT_OUTPUT_ERROR, PRISMCC_PROJECT_OUTPUT_EXISTS
 };
 int prismcc_compile_project(const char* root, const char* input, const char* output,
-    int overwrite, char* error, uint32_t capacity, PrismCCDiagnostic* diagnostic);
+    uint32_t api_version, int gui, int overwrite, char* error, uint32_t capacity, PrismCCDiagnostic* diagnostic);
 /* Image points to compiler-owned storage until the next compilation. */
-int prismcc_compile_preview(const char* root, const char* input, const uint8_t** image,
+int prismcc_compile_preview(const char* root, const char* input, uint32_t api_version, int gui, const uint8_t** image,
     uint32_t* image_size, char* error, uint32_t capacity, PrismCCDiagnostic* diagnostic);
 int prismcc_compile_file(const char* abs_input_path, const char* abs_output_path, char* out_error, uint32_t out_error_capacity);
 

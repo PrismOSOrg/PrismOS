@@ -39,7 +39,7 @@
 #define CLIENT_WIDTH 524U
 #define CLIENT_HEIGHT 360U
 #define GUI_EVENT_QUEUE 32U
-#define GUI_WINDOW_MAX 4U
+#define GUI_WINDOW_MAX APP_GUI_SLOTS
 #define DESKTOP_ITEMS_MAX 192U
 #define DESKTOP_CELL_WIDTH 100U
 #define DESKTOP_CELL_HEIGHT 100U
@@ -58,6 +58,14 @@ typedef struct {
 } DesktopItem;
 
 typedef struct {
+    ApplicationGui ui;
+    uint32_t owner, image_size;
+    int resumed;
+    char package[GUI_PATH_MAX];
+    uint8_t image[BCVM_GUI_IMAGE_MAX];
+} GuiVmWindow;
+
+typedef struct {
     uint32_t pid, x, y, width, height;
     char id[GUI_APP_ID_MAX], name[GUI_APP_NAME_MAX];
     char argument[GUI_PATH_MAX];
@@ -67,6 +75,7 @@ typedef struct {
     GuiEvent events[GUI_EVENT_QUEUE];
     uint32_t head, tail;
     int closing, resizable, is_ide, close_events;
+    GuiVmWindow* vm;
 } GuiWindow;
 
 typedef struct {
@@ -90,16 +99,19 @@ typedef struct {
 enum { CAPTURE_NONE, CAPTURE_ICON, CAPTURE_CLOSE, CAPTURE_COMPONENT, CAPTURE_DRAG, CAPTURE_RESIZE,
     CAPTURE_PREV, CAPTURE_NEXT, CAPTURE_CONSOLE };
 static Desktop desktop;
+static GuiVmWindow gui_vms[GUI_WINDOW_MAX];
+static uint32_t next_gui_pid = PROCESS_PID_LIMIT;
 static GuiScene scene_buffer;
 static GuiDirectory directory_buffer;
 static GuiFileContent file_buffer;
 static GuiFileSegment segment_buffer;
 static GuiIdeWrite ide_write_buffer;
+static uint8_t gui_file_transfer_buffer[4096U];
 static GuiIdeBuildRequest ide_build_request;
 static GuiIdeBuildResult ide_build_result;
 static uint32_t ide_build_pid;
 static int ide_build_for_run;
-static uint32_t ide_run_pid, ide_image_size;
+static uint32_t ide_run_pid, ide_image_size, ide_gui_pid;
 static const uint8_t* ide_image;
 static BcvmPreview ide_preview;
 static BcvmPreviewInput ide_preview_input;
@@ -153,6 +165,12 @@ static void set_status(const char* text) {
 }
 
 static int send_event(GuiWindow* window, GuiEvent event) {
+    if (window->vm != 0) {
+        if (application_gui_event(&window->vm->ui, &event) == 0) return 0;
+        WARNING_LOG("GUI Application activation queue full");
+        set_status("Application input queue full.");
+        return -1;
+    }
     if (event.type == GUI_EVENT_RESIZE) {
         for (uint32_t i = window->tail; i != window->head; i = (i + 1U) % GUI_EVENT_QUEUE) {
             if (window->events[i].type == GUI_EVENT_RESIZE) {
@@ -194,34 +212,18 @@ static void focus_window(uint32_t pid) {
     }
 }
 
-static int open_app_path(const char* path, const char* argument) {
-    uint32_t slot, pid, length = 0U;
-    GuiWindow* window;
-    app_loader_image_t image;
-    int is_ide = strcmp(path, IDE_APP_PATH) == 0;
-    const char* name = path;
-    if (is_ide) {
-        for (uint32_t i = 0U; i < GUI_WINDOW_MAX; i++) {
-            if (desktop.windows[i].pid != 0U && desktop.windows[i].is_ide) {
-                focus_window(desktop.windows[i].pid);
-                return 0;
-            }
-        }
-    }
-    for (const char* p = path; *p != '\0'; p++) if (*p == '/') name = p + 1;
-    while (name[length] != '\0' && name[length] != '.' && length + 1U < GUI_APP_ID_MAX) length++;
-    if (length == 0U) return -1;
-    if (desktop.window_count >= GUI_WINDOW_MAX) return -1;
-    for (slot = 0U; slot < GUI_WINDOW_MAX; slot++) if (desktop.windows[slot].pid == 0U) break;
-    if (slot == GUI_WINDOW_MAX || app_loader_load_image(path, &image) != 0
-        || image.header.flags != PRISM_APP_FLAG_GUI
-        || process_create(image.image, image.image_size, image.entry_offset, &pid) != 0) {
-        ERROR_LOG("desktop could not load GUI application");
-        return -1;
-    }
-    window = &desktop.windows[slot];
+static uint32_t free_window_slot(void) {
+    for (uint32_t i = 0U; i < GUI_WINDOW_MAX; i++)
+        if (desktop.windows[i].pid == 0U) return i;
+    return GUI_WINDOW_MAX;
+}
+
+static void attach_window(uint32_t slot, uint32_t pid, const char* name, uint32_t length,
+    int is_ide, const char* argument, GuiVmWindow* vm) {
+    GuiWindow* window = &desktop.windows[slot];
     memset(window, 0, sizeof(*window));
     window->pid = pid;
+    window->vm = vm;
     window->is_ide = is_ide;
     window->width = WINDOW_WIDTH;
     window->height = WINDOW_HEIGHT;
@@ -241,6 +243,60 @@ static int open_app_path(const char* path, const char* argument) {
     desktop.order[desktop.window_count++] = pid;
     focus_window(pid);
     notify_tasks();
+}
+
+static uint32_t open_gui_vm(const uint8_t* image, uint32_t size, const char* name, uint32_t length,
+    const char* package, uint32_t owner) {
+    uint32_t slot = free_window_slot();
+    if (slot == GUI_WINDOW_MAX || size > BCVM_GUI_IMAGE_MAX
+        || !bytecode_vm_gui_valid_image(image, size)) {
+        ERROR_LOG("desktop could not start GUI bytecode: no free window or invalid image");
+        return 0U;
+    }
+    GuiVmWindow* vm = &gui_vms[slot];
+    memset(&vm->ui, 0, sizeof(vm->ui));
+    vm->owner = owner;
+    vm->resumed = 0;
+    vm->image_size = size;
+    vm->package[0] = '\0';
+    if (package != 0) copy_text(vm->package, package, sizeof(vm->package));
+    memcpy(vm->image, image, size);
+    uint32_t pid;
+    do {
+        pid = next_gui_pid++;
+        if (next_gui_pid == 0U) next_gui_pid = PROCESS_PID_LIMIT;
+    } while (find_window(pid) != 0);
+    attach_window(slot, pid, name, length, 0, 0, vm);
+    return pid;
+}
+
+static int open_app_path(const char* path, const char* argument) {
+    int is_ide = strcmp(path, IDE_APP_PATH) == 0;
+    if (is_ide) {
+        for (uint32_t i = 0U; i < GUI_WINDOW_MAX; i++) {
+            if (desktop.windows[i].pid != 0U && desktop.windows[i].is_ide) {
+                focus_window(desktop.windows[i].pid);
+                return 0;
+            }
+        }
+    }
+    const char* name = ide_leaf(path);
+    uint32_t length = 0U;
+    while (name[length] != '\0' && name[length] != '.' && length + 1U < GUI_APP_ID_MAX) length++;
+    uint32_t slot = free_window_slot(), pid;
+    app_loader_image_t image;
+    if (length == 0U || slot == GUI_WINDOW_MAX || app_loader_load_image(path, &image) != 0) {
+        ERROR_LOG("desktop could not load GUI application");
+        return -1;
+    }
+    if (image.header.flags == PRISM_APP_FLAGS_GUI_VM && image.entry_offset == 0U && argument == 0)
+        return open_gui_vm(image.image, image.image_size, name, length, path, 0U) != 0U ? 0 : -1;
+    if (image.header.flags != PRISM_APP_FLAG_GUI
+        || process_create(image.image, image.image_size, image.entry_offset, &pid) != 0) {
+        ERROR_LOG("desktop could not start GUI application");
+        return -1;
+    }
+    attach_window(slot, pid, name, length, is_ide, argument, 0);
     return 0;
 }
 
@@ -269,9 +325,23 @@ static int open_bitmap(const char* path) {
 }
 static int close_window(uint32_t pid) {
     GuiWindow* window = find_window(pid);
-    if (window == 0 || process_kill(pid) != 0) return -1;
+    if (window == 0 || (window->vm == 0 && process_kill(pid) != 0)) return -1;
+    if (window->vm != 0) {
+        bytecode_vm_gui_discard((uint32_t)(window - desktop.windows));
+        if (ide_gui_pid == pid) {
+            ide_gui_pid = 0U;
+            ide_preview.state = window->vm->ui.state >= BCVM_PREVIEW_EXITED
+                ? window->vm->ui.state : BCVM_PREVIEW_STOPPED;
+            ide_preview.exit_code = window->vm->ui.exit_code;
+        }
+    }
     if (ide_build_pid == pid) ide_build_pid = 0U;
-    if (ide_run_pid == pid) ide_run_pid = 0U;
+    if (ide_run_pid == pid) {
+        uint32_t child = ide_gui_pid;
+        ide_run_pid = 0U;
+        if (child != 0U) (void)close_window(child);
+        else bytecode_vm_preview_discard();
+    }
     for (uint32_t i = 0U; i < desktop.window_count; i++) {
         if (desktop.order[i] == pid) {
             for (uint32_t j = i + 1U; j < desktop.window_count; j++) desktop.order[j - 1U] = desktop.order[j];
@@ -437,7 +507,7 @@ static int ide_write(uint32_t pid, uint32_t address) {
         uint32_t length = (uint32_t)(leaf - write->path - 1);
         memcpy(parent, write->path, length);
         parent[length] = '\0';
-        if (!ide_path(parent, 1) || !ide_manifest_parse(write->data, write->size, &project))
+        if (!ide_path(parent, 1) || ide_manifest_parse(write->data, write->size, &project) != IDE_MANIFEST_OK)
             return -1;
     } else {
         uint32_t length;
@@ -476,32 +546,50 @@ static void complete_ide_build(void) {
         copy_text(result->message, "Cannot read PROJECT.PRJ.", sizeof(result->message));
         return;
     }
-    if (size != total || !ide_manifest_parse(manifest, size, &project)
-        || !ide_join(source, root, project.source)
-        || !ide_join(result->output, root, project.target == IDE_TARGET_PDR ? "BUILD.PDR" : "BUILD.APP")) {
+    int parsed = size == total ? ide_manifest_parse(manifest, size, &project) : IDE_MANIFEST_INVALID;
+    if (parsed == IDE_MANIFEST_UNSUPPORTED_API) {
+        result->result = GUI_IDE_API_VERSION_ERROR;
+        copy_text(result->message, "Unsupported Application API in PROJECT.PRJ.",
+            sizeof(result->message));
+        return;
+    }
+    if (parsed != IDE_MANIFEST_OK || !ide_join(source, root, project.source)
+        || !ide_join(result->output, root, project.target == IDE_TARGET_PDR ? "BUILD.PDR"
+            : project.target == IDE_TARGET_GUI ? "WINDOW.APP"
+            : project.target == IDE_TARGET_APPLICATION ? "PROGRAM.APP" : "BUILD.APP")) {
         result->result = GUI_IDE_MANIFEST_ERROR;
         copy_text(result->message, "Invalid PROJECT.PRJ: check version, name, source and target.",
             sizeof(result->message));
         return;
     }
-    if (ide_build_for_run && project.target != IDE_TARGET_APP) {
+    if (ide_build_for_run && project.target == IDE_TARGET_PDR) {
         result->result = GUI_IDE_TARGET_ERROR;
-        copy_text(result->message, "Run supports APP projects only; PDR drivers must use the console.",
+        copy_text(result->message, "PDR drivers cannot run in PrismIDE. Use the console.",
             sizeof(result->message));
         return;
     }
-    int compiled;
+    int compiled, gui = project.target == IDE_TARGET_GUI;
     if (ide_build_for_run) {
         result->output[0] = '\0';
-        compiled = prismcc_compile_preview(root, source, &ide_image, &ide_image_size,
+        compiled = prismcc_compile_preview(root, source, project.api_version, gui, &ide_image, &ide_image_size,
             result->message, sizeof(result->message), &diagnostic);
         if (compiled == PRISMCC_PROJECT_OK) {
+            if (gui) {
+                ide_gui_pid = open_gui_vm(ide_image, ide_image_size, project.name,
+                    ide_length(project.name), 0, ide_build_pid);
+                if (ide_gui_pid == 0U) {
+                    result->result = GUI_IDE_LAUNCH_ERROR;
+                    copy_text(result->message, "Close another window and run again.", sizeof(result->message));
+                    return;
+                }
+            }
             memset(&ide_preview, 0, sizeof(ide_preview));
             ide_input_ready = ide_preview_resume = 0;
             ide_run_pid = ide_build_pid;
         }
     } else compiled = prismcc_compile_project(root, source, result->output,
-        (int)ide_build_request.overwrite, result->message, sizeof(result->message), &diagnostic);
+        project.api_version, gui, (int)ide_build_request.overwrite,
+        result->message, sizeof(result->message), &diagnostic);
     switch (compiled) {
         case PRISMCC_PROJECT_OK: result->result = GUI_IDE_OK; break;
         case PRISMCC_PROJECT_READ_ERROR: result->result = GUI_IDE_READ_ERROR; break;
@@ -517,11 +605,123 @@ static void complete_ide_build(void) {
 }
 
 static void tick_ide_run(void) {
-    if (ide_run_pid == 0U || (ide_preview.state != BCVM_PREVIEW_RUNNING && !ide_input_ready)) return;
+    if (ide_run_pid == 0U || ide_gui_pid != 0U
+        || (ide_preview.state != BCVM_PREVIEW_RUNNING && !ide_input_ready)) return;
     bytecode_vm_preview_slice(ide_image, ide_image_size, &ide_preview,
         ide_input_ready ? &ide_preview_input : 0, ide_preview_resume);
     ide_preview_resume = 1;
     ide_input_ready = 0;
+}
+
+static void tick_gui_windows(void) {
+    for (uint32_t i = 0U; i < GUI_WINDOW_MAX; i++) {
+        GuiWindow* window = &desktop.windows[i];
+        GuiVmWindow* vm = window->vm;
+        if (vm == 0) continue;
+        bytecode_vm_gui_slice(i, vm->image, vm->image_size, vm->package[0] != '\0' ? vm->package : 0,
+            &vm->ui, vm->resumed);
+        vm->resumed = 1;
+        if (vm->ui.state >= BCVM_PREVIEW_EXITED) {
+            if (vm->owner == 0U)
+                set_status(vm->ui.state == BCVM_PREVIEW_STEP_LIMIT ? "GUI Application instruction limit reached."
+                    : vm->ui.state != BCVM_PREVIEW_EXITED ? "GUI Application runtime error."
+                    : vm->ui.exit_code == 0 ? "GUI Application exited." : "GUI Application returned an error.");
+            if (close_window(window->pid) != 0) ERROR_LOG("desktop could not close finished GUI Application");
+        } else if (vm->ui.dirty) {
+            if (vm->ui.title[0] != '\0') copy_text(window->name, vm->ui.title, sizeof(window->name));
+            vm->ui.dirty = 0U;
+            desktop.dirty = 1;
+        }
+    }
+}
+
+static int normalize_file_path(const char* path, char* normalized) {
+    return valid_text(path, GUI_PATH_MAX) && path[0] == '/'
+        && vfs_normalize_path("/", path, normalized, GUI_PATH_MAX) == 0
+        && normalized[1] != '\0';
+}
+
+static int file_parent_path(const char* path, char* parent, const char** leaf) {
+    uint32_t length = 0U, slash = UINT32_MAX;
+    while (path[length] != '\0') {
+        if (path[length] == '/') slash = length;
+        length++;
+    }
+    if (slash == UINT32_MAX || slash + 1U == length) return -1;
+    *leaf = path + slash + 1U;
+    if (slash == 0U) {
+        parent[0] = '/';
+        parent[1] = '\0';
+    } else {
+        memcpy(parent, path, slash);
+        parent[slash] = '\0';
+    }
+    return 0;
+}
+
+static int same_file_parent(const char* left, const char* right) {
+    char left_parent[GUI_PATH_MAX], right_parent[GUI_PATH_MAX];
+    const char* left_leaf;
+    const char* right_leaf;
+    return file_parent_path(left, left_parent, &left_leaf) == 0
+        && file_parent_path(right, right_parent, &right_leaf) == 0
+        && strcmp(left_parent, right_parent) == 0;
+}
+
+static int transfer_file(const GuiFileTransfer* request) {
+    char source[GUI_PATH_MAX], destination[GUI_PATH_MAX], parent[GUI_PATH_MAX];
+    const char* destination_leaf;
+    uint32_t offset = 0U, read_size = 0U, total = 0U;
+    int source_is_directory = 0, destination_is_directory = 0, parent_is_directory = 0;
+    if (request->move > 1U
+        || !normalize_file_path(request->source, source)
+        || !normalize_file_path(request->destination, destination)
+        || strcmp(source, destination) == 0
+        || vfs_path_is_dir(source, &source_is_directory) != 0 || source_is_directory
+        || vfs_path_is_dir(destination, &destination_is_directory) == 0
+        || file_parent_path(destination, parent, &destination_leaf) != 0
+        || vfs_path_is_dir(parent, &parent_is_directory) != 0 || !parent_is_directory) return -1;
+
+    if (request->move && same_file_parent(source, destination)) {
+        if (vfs_rename(source, destination_leaf) != 0) return -1;
+        (void)reload_desktop();
+        return 0;
+    }
+
+    if (vfs_read_file_segment(source, 0U, (char*)gui_file_transfer_buffer,
+            sizeof(gui_file_transfer_buffer), &read_size, &total) != 0) return -1;
+    if (total == 0U) {
+        if (vfs_write_file(destination, "", 0U, 0) != 0) return -1;
+    } else {
+        while (offset < total) {
+            if (read_size == 0U || read_size > sizeof(gui_file_transfer_buffer)
+                || vfs_write_file(destination, (const char*)gui_file_transfer_buffer,
+                    read_size, offset != 0U) != 0) {
+                int is_directory;
+                if (vfs_path_is_dir(destination, &is_directory) == 0
+                    && !is_directory && vfs_rm(destination) != 0)
+                    ERROR_LOG("file transfer failed and partial destination could not be removed");
+                return -1;
+            }
+            offset += read_size;
+            if (offset < total && vfs_read_file_segment(source, offset,
+                    (char*)gui_file_transfer_buffer, sizeof(gui_file_transfer_buffer),
+                    &read_size, &total) != 0) {
+                int is_directory;
+                if (vfs_path_is_dir(destination, &is_directory) == 0
+                    && !is_directory && vfs_rm(destination) != 0)
+                    ERROR_LOG("file transfer failed and partial destination could not be removed");
+                return -1;
+            }
+        }
+    }
+
+    if (request->move && vfs_rm(source) != 0) {
+        (void)reload_desktop();
+        return 1;
+    }
+    (void)reload_desktop();
+    return 0;
 }
 
 static int32_t desktop_service(uint32_t pid, uint32_t operation, uint32_t address, uint32_t extra) {
@@ -566,8 +766,10 @@ static int32_t desktop_service(uint32_t pid, uint32_t operation, uint32_t addres
     }
     if (operation == GUI_SERVICE_IDE_RUN_STOP) {
         if (ide_run_pid != pid || ide_preview.state >= BCVM_PREVIEW_EXITED) return -1;
+        if (ide_gui_pid != 0U) return close_window(ide_gui_pid);
         ide_input_ready = 0;
         ide_preview.state = BCVM_PREVIEW_STOPPED;
+        bytecode_vm_preview_discard();
         return 0;
     }
     if (operation == GUI_SERVICE_WINDOW_INFO) {
@@ -690,6 +892,23 @@ static int32_t desktop_service(uint32_t pid, uint32_t operation, uint32_t addres
                 &segment_buffer.size, &segment_buffer.total) != 0) return -1;
         return process_copy_to(pid, address, &segment_buffer, sizeof(segment_buffer));
     }
+    if (operation == GUI_SERVICE_FILE_TRANSFER) {
+        GuiFileTransfer transfer;
+        if (process_copy_from(pid, &transfer, address, sizeof(transfer)) != 0) return -1;
+        return transfer_file(&transfer);
+    }
+    if (operation == GUI_SERVICE_FILE_RENAME) {
+        GuiFileRename rename;
+        char normalized[GUI_PATH_MAX];
+        int is_directory;
+        if (process_copy_from(pid, &rename, address, sizeof(rename)) != 0
+            || !normalize_file_path(rename.path, normalized)
+            || !valid_text(rename.name, sizeof(rename.name))
+            || vfs_path_is_dir(normalized, &is_directory) != 0
+            || vfs_rename(normalized, rename.name) != 0) return -1;
+        (void)reload_desktop();
+        return 0;
+    }
     if (operation >= GUI_SERVICE_CREATE_FILE && operation <= GUI_SERVICE_DELETE_DIRECTORY) {
         char path[GUI_PATH_MAX], normalized[GUI_PATH_MAX];
         if (process_copy_from(pid, path, address, sizeof(path)) != 0 || !valid_text(path, sizeof(path))
@@ -697,7 +916,11 @@ static int32_t desktop_service(uint32_t pid, uint32_t operation, uint32_t addres
             || normalized[1] == '\0') return -1;
         int result;
         switch (operation) {
-            case GUI_SERVICE_CREATE_FILE: result = vfs_touch(normalized); break;
+            case GUI_SERVICE_CREATE_FILE: {
+                int is_directory;
+                result = vfs_path_is_dir(normalized, &is_directory) == 0 ? -1 : vfs_touch(normalized);
+                break;
+            }
             case GUI_SERVICE_CREATE_DIRECTORY: result = vfs_mkdir(normalized); break;
             case GUI_SERVICE_DELETE_FILE: result = vfs_rm(normalized); break;
             default: result = vfs_rmdir(normalized); break;
@@ -792,8 +1015,9 @@ static void draw_window(const GuiWindow* window) {
     draw_text(window->name, x + 10U, y + 4U, 16U, DESKTOP_TEXT);
     console_fill_rgb_round_rect(x + window->width - 26U, y + 3U, 21U, 20U, 4U, 0x9B4D50U);
     draw_text("X", x + window->width - 21U, y + 3U, 16U, DESKTOP_TEXT);
-    for (uint32_t i = 0U; i < window->scene.count; i++) {
-        const GuiComponent* component = &window->scene.components[i];
+    const GuiScene* scene = window->vm != 0 ? &window->vm->ui.scene : &window->scene;
+    for (uint32_t i = 0U; i < scene->count; i++) {
+        const GuiComponent* component = &scene->components[i];
         uint32_t cx = x + CLIENT_X + component->x, cy = y + CLIENT_Y + component->y;
         uint32_t background = WINDOW_BACKGROUND;
         uint32_t width, height;
@@ -862,6 +1086,8 @@ static void draw_window(const GuiWindow* window) {
         console_set_rgb_clip(cx, cy, width, height);
         if (component->type != GUI_COMPONENT_LABEL) {
             console_fill_rgb_round_rect(cx, cy, component->width, component->height, 4U, background);
+            if (window->vm != 0 && desktop.focus == window->pid && component->id == window->vm->ui.focus)
+                console_fill_rgb_rect(cx + 4U, cy + component->height - 3U, component->width - 8U, 2U, 0x61A5E8U);
         }
         console_set_rgb_clip(cx, cy, width, height);
         draw_text(component->text, cx + 4U, cy + 3U, 16U, DESKTOP_TEXT);
@@ -936,8 +1162,9 @@ static uint32_t component_at(const GuiWindow* window, uint32_t x, uint32_t y) {
     if (!in_rect(x, y, window->x + CLIENT_X, window->y + CLIENT_Y,
             window->width - (WINDOW_WIDTH - CLIENT_WIDTH),
             window->height - (WINDOW_HEIGHT - CLIENT_HEIGHT))) return 0U;
-    for (uint32_t i = window->scene.count; i > 0U; i--) {
-        const GuiComponent* c = &window->scene.components[i - 1U];
+    const GuiScene* scene = window->vm != 0 ? &window->vm->ui.scene : &window->scene;
+    for (uint32_t i = scene->count; i > 0U; i--) {
+        const GuiComponent* c = &scene->components[i - 1U];
         if (c->type != GUI_COMPONENT_LABEL && in_rect(x, y, window->x + CLIENT_X + c->x,
                 window->y + CLIENT_Y + c->y, c->width, c->height)) return c->id;
     }
@@ -990,7 +1217,10 @@ static void mouse_press(void) {
         }
         return;
     }
-    desktop.focus = 0U;
+    if (desktop.focus != 0U) {
+        desktop.focus = 0U;
+        desktop.dirty = 1;
+    }
     for (uint32_t i = 0U; i < desktop.item_count; i++) {
         if (in_rect(desktop.cursor_x, desktop.cursor_y,
                 (i % desktop.columns) * DESKTOP_CELL_WIDTH,
@@ -1180,8 +1410,12 @@ int gui_desktop_run(void) {
         key = keyboard_poll_event();
         if (key.type != KEY_EVENT_NONE && desktop.focus != 0U) {
             GuiWindow* window = find_window(desktop.focus);
-            if (window != 0)
+            if (window != 0 && window->pid == ide_gui_pid && key.type == KEY_EVENT_CHARACTER
+                && key.character == 27 && (key.modifiers & KEY_MOD_CTRL)) {
+                if (close_window(window->pid) != 0) set_status("Could not stop GUI preview.");
+            } else if (window != 0) {
                 (void)send_event(window, (GuiEvent){GUI_EVENT_KEY, 0U, key.type, key.character, key.modifiers});
+            }
         }
         for (uint32_t i = 0U; running && i < 128U; i++) {
             mouse_result = mouse_poll_event(&mouse);
@@ -1194,11 +1428,12 @@ int gui_desktop_run(void) {
             last_tick = system_uptime_ms();
             (void)process_schedule();
             tick_ide_run();
+            tick_gui_windows();
             apply_display_request();
             for (uint32_t i = 0U; i < GUI_WINDOW_MAX; i++) {
                 GuiWindow* window = &desktop.windows[i];
                 ProcessInfo info;
-                if (window->pid != 0U && (window->closing
+                if (window->pid != 0U && window->vm == 0 && (window->closing
                     || (process_get_info(window->pid, &info) == 0 && info.state == PROCESS_EXITED))) {
                     if (!window->closing) set_status("Application exited.");
                     if (close_window(window->pid) != 0) ERROR_LOG("desktop could not release an application");

@@ -1,12 +1,13 @@
 #include "apps/prismcc_runtime.h"
+#include "apps/application_api.h"
 
 #include "apps/app_format.h"
 #include "debug/log.h"
 #include "filesystem/vfs.h"
 
 #define PRISMCC_MAX_SOURCE_SIZE (32U * 1024U)
-#define PRISMCC_MAX_CODE_SIZE (48U * 1024U)
-#define PRISMCC_MAX_DATA_SIZE (16U * 1024U)
+#define PRISMCC_MAX_CODE_SIZE BCVM_CODE_MAX
+#define PRISMCC_MAX_DATA_SIZE BCVM_DATA_MAX
 #define PRISMCC_MAX_LOCALS 512U
 #define PRISMCC_MAX_TOKEN_TEXT 64U
 #define PRISMCC_MAX_FUNCTIONS 64U
@@ -210,6 +211,8 @@ typedef struct {
     uint32_t main_entry;
     uint8_t current_function_return_type;
     uint8_t driver_mode;
+    uint8_t application_mode;
+    uint8_t gui_mode;
     uint8_t error_has_location;
     uint8_t bounded, nesting;
     const char* error;
@@ -1280,6 +1283,17 @@ static void next_token(PrismCompiler* compiler) {
     if (lexer_error != 0 && compiler->error == 0) {
         compiler->error = lexer_error;
         compiler->error_has_location = 1U;
+    } else if (compiler->application_mode && compiler->error == 0) {
+        TokenType type = compiler->lexer.current.type;
+        if (compiler->gui_mode && ((type >= TOK_PRINT && type <= TOK_INPUT_EQ) || type == TOK_APP_READ_KEY)) {
+            compiler->error = "console input/output is unavailable in GUI Applications; use gui_*";
+            compiler->error_has_location = 1U;
+        } else if ((type >= TOK_FILE_READ && type <= TOK_DRIVER_IRQ_ACK
+                && type != TOK_APP_READ_KEY && type != TOK_APP_EXIT)
+            || type == TOK_INPUT_INT) {
+            compiler->error = "not available in Application projects; see the Application API reference";
+            compiler->error_has_location = 1U;
+        }
     }
 }
 
@@ -1574,6 +1588,24 @@ static int leave_syntax(PrismCompiler* compiler, int result) {
     return result;
 }
 
+typedef struct {
+    const char* name;
+    uint8_t arity, string_arguments, string_result;
+} ApplicationCall;
+
+#define APPLICATION_SIGNATURE(id, name, arity, arguments, result) [id] = {#name, arity, arguments, result},
+static const ApplicationCall application_calls[] = {
+    PRISM_APPLICATION_CALLS(APPLICATION_SIGNATURE)
+    PRISM_GUI_CALLS(APPLICATION_SIGNATURE)
+};
+#undef APPLICATION_SIGNATURE
+
+static int application_call(const char* name) {
+    for (uint32_t i = 0U; i < APP_API_CALL_COUNT; i++)
+        if (string_equals(name, application_calls[i].name)) return (int)i;
+    return -1;
+}
+
 static uint8_t guess_expression_type(PrismCompiler* compiler) {
     TokenType type = compiler->lexer.current.type;
 
@@ -1596,6 +1628,15 @@ static uint8_t guess_expression_type(PrismCompiler* compiler) {
     }
 
     if (token_is_name(type)) {
+        if (compiler->application_mode) {
+            int call = application_call(compiler->lexer.current.text);
+            if (call >= 0 && application_calls[call].string_result) {
+                Lexer peek = compiler->lexer;
+                const char* lexer_error = 0;
+                if (lexer_next(&peek, &lexer_error).type == TOK_LPAREN && lexer_error == 0)
+                    return (uint8_t)LOCAL_TYPE_STRING;
+            }
+        }
         Local* local = find_local_entry(compiler, compiler->lexer.current.text);
         if (local != 0) {
             Lexer peek = compiler->lexer;
@@ -1985,6 +2026,8 @@ static int parse_struct_definition(PrismCompiler* compiler) {
 static int parse_call_after_name(PrismCompiler* compiler, const char* name, int discard_return) {
     uint8_t arg_count = 0;
     uint8_t arg_types[PRISMCC_MAX_PARAMS];
+    int api = compiler->application_mode ? application_call(name) : -1;
+    uint32_t call_offset = compiler->lexer.current.offset;
 
     if (expect(compiler, TOK_LPAREN, "expected '(' in function call") != 0) {
         return -1;
@@ -2014,6 +2057,31 @@ static int parse_call_after_name(PrismCompiler* compiler, const char* name, int 
 
     if (expect(compiler, TOK_RPAREN, "expected ')' after call arguments") != 0) {
         return -1;
+    }
+
+    if (api >= 0) {
+        const ApplicationCall* call = &application_calls[api];
+        if ((api >= APP_API_GUI_TITLE && !compiler->gui_mode) || (api == APP_API_WRITE && compiler->gui_mode))
+            compiler->error = "API call is unavailable for this Application type";
+        else if (arg_count != call->arity)
+            compiler->error = call->arity == 0U ? "Application API call takes no arguments"
+                : "wrong number of arguments for Application API call";
+        else for (uint32_t i = 0U; i < arg_count; i++) {
+            int string = (call->string_arguments & (1U << i)) != 0U;
+            if (arg_types[i] != (string ? LOCAL_TYPE_STRING : LOCAL_TYPE_INT)) {
+                compiler->error = string ? "Application API call requires a string argument"
+                    : "Application API call requires an integer control ID";
+                break;
+            }
+        }
+        if (compiler->error != 0) {
+            compiler->lexer.current.offset = call_offset;
+            compiler->error_has_location = 1U;
+            return -1;
+        }
+        if (emit_u8(compiler, BCVM_OP_APPLICATION) != 0 || emit_u8(compiler, (uint8_t)api) != 0)
+            return -1;
+        return discard_return ? emit_u8(compiler, BCVM_OP_POP) : 0;
     }
 
     if (emit_call_by_name(compiler, name, arg_count, arg_types) != 0) {
@@ -4077,6 +4145,11 @@ static int parse_function(PrismCompiler* compiler) {
     }
 
     copy_string(function_name, compiler->lexer.current.text, sizeof(function_name));
+    if (compiler->application_mode && application_call(function_name) >= 0) {
+        compiler->error = "cannot redefine an Application API function";
+        compiler->error_has_location = 1U;
+        return -1;
+    }
     next_token(compiler);
 
     if (expect(compiler, TOK_LPAREN, "expected '(' after function name") != 0) {
@@ -4127,6 +4200,12 @@ static int parse_function(PrismCompiler* compiler) {
         }
     }
 
+    if (compiler->application_mode && string_equals(function_name, "main")
+        && (return_type != TOK_INT || param_count != 0U || compiler->main_entry != UINT32_MAX)) {
+        compiler->error = "Application entry point must be int main()";
+        compiler->error_has_location = 1U;
+        return -1;
+    }
     if (expect(compiler, TOK_RPAREN, "expected ')' after parameter list") != 0) {
         return -1;
     }
@@ -4272,6 +4351,12 @@ static int parse_program(PrismCompiler* compiler) {
             return -1;
         }
 
+        if (compiler->application_mode) {
+            compiler->error = "Application statements must be inside a function; define int main()";
+            compiler->error_has_location = 1U;
+            return -1;
+        }
+
         if (!implicit_main_started) {
             compiler->main_entry = compiler->code_size;
             compiler->local_count = 0;
@@ -4359,7 +4444,7 @@ static int path_is_driver_package(const char* path) {
 
 static int compile_file(const char* input_abs_path, const char* output_abs_path,
     char* out_error, uint32_t out_error_capacity, PrismCCDiagnostic* diagnostic,
-    ProjectInput* project, int overwrite, uint32_t* preview_size) {
+    ProjectInput* project, int overwrite, uint32_t* preview_size, uint32_t api_version, int gui) {
     uint32_t source_size = 0;
     uint32_t vm_image_size;
     uint32_t total_size;
@@ -4371,6 +4456,11 @@ static int compile_file(const char* input_abs_path, const char* output_abs_path,
     }
     if (input_abs_path == 0 || (output_abs_path == 0 && preview_size == 0)) {
         set_error(out_error, out_error_capacity, "invalid compiler paths");
+        return PRISMCC_PROJECT_COMPILE_ERROR;
+    }
+    if ((gui || api_version != 0U) && (api_version != PRISM_APPLICATION_API
+        || (output_abs_path != 0 && path_is_driver_package(output_abs_path)))) {
+        set_error(out_error, out_error_capacity, "unsupported Application API version or output target");
         return PRISMCC_PROJECT_COMPILE_ERROR;
     }
 
@@ -4395,6 +4485,8 @@ static int compile_file(const char* input_abs_path, const char* output_abs_path,
     compiler.call_patch_count = 0;
     compiler.main_entry = 0xFFFFFFFFU;
     compiler.driver_mode = output_abs_path != 0 && path_is_driver_package(output_abs_path);
+    compiler.application_mode = api_version != 0U;
+    compiler.gui_mode = gui != 0;
     compiler.error = 0;
     compiler.error_has_location = 0U;
     compiler.bounded = project != 0;
@@ -4428,14 +4520,16 @@ static int compile_file(const char* input_abs_path, const char* output_abs_path,
 
     write_u32le(&output_buffer[0], PRISM_APP_MAGIC);
     write_u16le(&output_buffer[4], PRISM_APP_FORMAT_VERSION);
-    write_u16le(&output_buffer[6], compiler.driver_mode ? PRISM_APP_FLAG_DRIVER : 0U);
+    write_u16le(&output_buffer[6], compiler.driver_mode ? PRISM_APP_FLAG_DRIVER
+        : compiler.gui_mode ? PRISM_APP_FLAGS_GUI_VM : 0U);
     write_u32le(&output_buffer[8], 0U);
     write_u32le(&output_buffer[12], vm_image_size);
     write_u32le(&output_buffer[16], 0U);
 
     write_u32le(&output_buffer[PRISM_APP_HEADER_SIZE + 0U], BCVM_MAGIC);
-    write_u16le(&output_buffer[PRISM_APP_HEADER_SIZE + 4U], BCVM_VERSION);
-    write_u16le(&output_buffer[PRISM_APP_HEADER_SIZE + 6U], 0U);
+    write_u16le(&output_buffer[PRISM_APP_HEADER_SIZE + 4U],
+        compiler.gui_mode ? BCVM_GUI_VERSION : compiler.application_mode ? BCVM_APPLICATION_VERSION : BCVM_VERSION);
+    write_u16le(&output_buffer[PRISM_APP_HEADER_SIZE + 6U], (uint16_t)api_version);
     write_u32le(&output_buffer[PRISM_APP_HEADER_SIZE + 8U], compiler.code_size);
     write_u32le(&output_buffer[PRISM_APP_HEADER_SIZE + 12U], compiler.data_size);
     write_u32le(&output_buffer[PRISM_APP_HEADER_SIZE + 16U], compiler.main_entry);
@@ -4487,17 +4581,17 @@ static int compile_file(const char* input_abs_path, const char* output_abs_path,
 }
 
 int prismcc_compile_project(const char* root, const char* input, const char* output,
-    int overwrite, char* error, uint32_t capacity, PrismCCDiagnostic* diagnostic) {
+    uint32_t api_version, int gui, int overwrite, char* error, uint32_t capacity, PrismCCDiagnostic* diagnostic) {
     ProjectInput project = {root, 0U, 0U, 0};
-    return compile_file(input, output, error, capacity, diagnostic, &project, overwrite, 0);
+    return compile_file(input, output, error, capacity, diagnostic, &project, overwrite, 0, api_version, gui);
 }
 
-int prismcc_compile_preview(const char* root, const char* input, const uint8_t** image,
+int prismcc_compile_preview(const char* root, const char* input, uint32_t api_version, int gui, const uint8_t** image,
     uint32_t* image_size, char* error, uint32_t capacity, PrismCCDiagnostic* diagnostic) {
     ProjectInput project = {root, 0U, 0U, 0};
     *image = 0;
     *image_size = 0U;
-    int result = compile_file(input, 0, error, capacity, diagnostic, &project, 0, image_size);
+    int result = compile_file(input, 0, error, capacity, diagnostic, &project, 0, image_size, api_version, gui);
     if (result == PRISMCC_PROJECT_OK) *image = output_buffer + PRISM_APP_HEADER_SIZE;
     return result;
 }
@@ -4505,7 +4599,7 @@ int prismcc_compile_preview(const char* root, const char* input, const uint8_t**
 int prismcc_compile_file_diagnostic(const char* input_abs_path, const char* output_abs_path,
     char* out_error, uint32_t out_error_capacity, PrismCCDiagnostic* diagnostic) {
     return compile_file(input_abs_path, output_abs_path, out_error, out_error_capacity,
-        diagnostic, 0, 0, 0) == PRISMCC_PROJECT_OK ? 0 : -1;
+        diagnostic, 0, 0, 0, 0U, 0) == PRISMCC_PROJECT_OK ? 0 : -1;
 }
 
 int prismcc_compile_file(const char* input_abs_path, const char* output_abs_path,

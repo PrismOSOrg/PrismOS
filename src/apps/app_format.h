@@ -8,6 +8,8 @@
 #define PRISM_APP_FLAG_DRIVER 0x0001U
 #define PRISM_APP_FLAG_GUI 0x0002U
 #define PRISM_APP_FLAG_TERMINAL 0x0004U
+#define PRISM_APP_FLAG_GUI_VM 0x0008U
+#define PRISM_APP_FLAGS_GUI_VM (PRISM_APP_FLAG_GUI | PRISM_APP_FLAG_GUI_VM)
 
 typedef struct {
     uint32_t magic;
@@ -25,7 +27,12 @@ typedef struct {
 #define BCVM_MAGIC 0x4D564342U /* 'BCVM' */
 #define BCVM_MIN_COMPATIBLE_VERSION 2U
 #define BCVM_VERSION 4U
+#define BCVM_APPLICATION_VERSION 5U
+#define BCVM_GUI_VERSION 6U
+#define BCVM_CODE_MAX (48U * 1024U)
+#define BCVM_DATA_MAX (16U * 1024U)
 #define BCVM_IMAGE_HEADER_SIZE 20U
+#define BCVM_GUI_IMAGE_MAX (BCVM_IMAGE_HEADER_SIZE + BCVM_CODE_MAX + BCVM_DATA_MAX)
 #define PRISM_DRIVER_ENTRY_MAGIC 0x52564450U /* 'PDVR' */
 #define PRISM_DRIVER_ENTRY_LEGACY_SIZE 16U
 #define PRISM_DRIVER_ENTRY_TABLE_SIZE 20U
@@ -133,6 +140,16 @@ enum {
     BCVM_OP_DRIVER_SERVICE_FIND = 0x5A,
     BCVM_OP_APP_WAIT_KEY_RELEASE = 0x5B,
     BCVM_OP_SYSTEM = 0x5C,
+    BCVM_OP_APPLICATION = 0x5D,
 };
+
+static inline int bcvm_restricted_opcode(uint8_t opcode) {
+    return (opcode >= BCVM_OP_DRIVER_SERIAL_WRITE && opcode <= BCVM_OP_DRIVER_PCI_READ_BAR32)
+        || (opcode >= BCVM_OP_DRIVER_PCI_CLAIM && opcode <= BCVM_OP_DRIVER_IRQ_ACK)
+        || (opcode >= BCVM_OP_FILE_READ && opcode <= BCVM_OP_FILE_EXISTS)
+        || opcode == BCVM_OP_SYSTEM || opcode == BCVM_OP_SET_FULLSCREEN
+        || opcode == BCVM_OP_DRAW_PIXEL || opcode == BCVM_OP_APP_WAIT_KEY_RELEASE
+        || opcode == BCVM_OP_DRIVER_SERVICE_CALL || opcode == BCVM_OP_DRIVER_SERVICE_FIND;
+}
 
 #endif

@@ -51,7 +51,9 @@ enum {
     GUI_SERVICE_IDE_RUN,
     GUI_SERVICE_IDE_RUN_STATUS,
     GUI_SERVICE_IDE_RUN_INPUT,
-    GUI_SERVICE_IDE_RUN_STOP
+    GUI_SERVICE_IDE_RUN_STOP,
+    GUI_SERVICE_FILE_TRANSFER,
+    GUI_SERVICE_FILE_RENAME
 };
 
 enum { GUI_EVENT_NONE = 0, GUI_EVENT_CLICK, GUI_EVENT_KEY, GUI_EVENT_REFRESH, GUI_EVENT_TASKS_CHANGED,
@@ -140,6 +142,15 @@ typedef struct {
 } GuiFileSegment;
 
 typedef struct {
+    char source[GUI_PATH_MAX], destination[GUI_PATH_MAX];
+    uint32_t move;
+} GuiFileTransfer;
+
+typedef struct {
+    char path[GUI_PATH_MAX], name[13];
+} GuiFileRename;
+
+typedef struct {
     char path[GUI_PATH_MAX];
     uint32_t size, overwrite;
     char data[GUI_FILE_SEGMENT_SIZE];
@@ -151,7 +162,8 @@ typedef struct {
 } GuiIdeRename;
 
 enum { GUI_IDE_PENDING, GUI_IDE_OK, GUI_IDE_COMPILE_ERROR, GUI_IDE_READ_ERROR,
-    GUI_IDE_OUTPUT_ERROR, GUI_IDE_OUTPUT_EXISTS, GUI_IDE_MANIFEST_ERROR, GUI_IDE_TARGET_ERROR };
+    GUI_IDE_OUTPUT_ERROR, GUI_IDE_OUTPUT_EXISTS, GUI_IDE_MANIFEST_ERROR, GUI_IDE_TARGET_ERROR,
+    GUI_IDE_API_VERSION_ERROR, GUI_IDE_LAUNCH_ERROR };
 
 typedef struct {
     char root[GUI_PATH_MAX];
