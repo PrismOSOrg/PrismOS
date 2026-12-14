@@ -27,6 +27,7 @@
 #define WINDOW_HEADER 0x353535U
 #define WINDOW_BORDER 0x4A4A4AU
 #define COMPONENT_BUTTON 0x404040U
+#define COMPONENT_PRESSED 0x202020U
 #define COMPONENT_INPUT 0x101010U
 #define COMPONENT_ROW 0x404040U
 #define DESKTOP_TEXT 0xF1F4F7U
@@ -117,6 +118,7 @@ static BcvmPreview ide_preview;
 static BcvmPreviewInput ide_preview_input;
 static int ide_preview_resume, ide_input_ready;
 static int reload_desktop(void);
+static int capture_hit(void);
 
 static void copy_text(char* destination, const char* source, uint32_t capacity) {
     uint32_t i = 0U;
@@ -1007,19 +1009,23 @@ static void draw_icon(uint32_t index) {
 
 static void draw_window(const GuiWindow* window) {
     uint32_t x = window->x, y = window->y;
+    int captured = desktop.capture_pid == window->pid && capture_hit();
     uint32_t client_width = window->width - (WINDOW_WIDTH - CLIENT_WIDTH);
     uint32_t client_height = window->height - (WINDOW_HEIGHT - CLIENT_HEIGHT);
     console_fill_rgb_round_rect(x, y, window->width, window->height, 6U, WINDOW_BORDER);
     console_fill_rgb_round_rect(x + 1U, y + 1U, window->width - 2U, window->height - 2U, 5U, WINDOW_BACKGROUND);
     console_fill_rgb_round_rect_custom(x + 1U, y + 1U, window->width - 2U, 25U, 5U, WINDOW_HEADER, true, true, false, false);
     draw_text(window->name, x + 10U, y + 4U, 16U, DESKTOP_TEXT);
-    console_fill_rgb_round_rect(x + window->width - 26U, y + 3U, 21U, 20U, 4U, 0x9B4D50U);
+    console_fill_rgb_round_rect(x + window->width - 26U, y + 3U, 21U, 20U, 4U,
+        captured && desktop.capture_kind == CAPTURE_CLOSE ? 0x70383AU : 0x9B4D50U);
     draw_text("X", x + window->width - 21U, y + 3U, 16U, DESKTOP_TEXT);
     const GuiScene* scene = window->vm != 0 ? &window->vm->ui.scene : &window->scene;
     for (uint32_t i = 0U; i < scene->count; i++) {
         const GuiComponent* component = &scene->components[i];
         uint32_t cx = x + CLIENT_X + component->x, cy = y + CLIENT_Y + component->y;
         uint32_t background = WINDOW_BACKGROUND;
+        int pressed = captured && desktop.capture_kind == CAPTURE_COMPONENT
+            && desktop.capture_id == component->id;
         uint32_t width, height;
         if (component->x >= client_width || component->y >= client_height) continue;
         width = component->width < client_width - component->x
@@ -1063,10 +1069,13 @@ static void draw_window(const GuiWindow* window) {
         if (component->type == GUI_COMPONENT_TAB || component->type == GUI_COMPONENT_TAB_ACTIVE) {
             console_set_rgb_clip(cx, cy, width, height);
             if (component->type == GUI_COMPONENT_TAB_ACTIVE) {
-                console_fill_rgb_rect(cx, cy, component->width, component->height, 0x101923U);
-                console_fill_rgb_rect(cx, cy, component->width, 2U, 0x61A5E8U);
+                console_fill_rgb_rect(cx, cy, component->width, component->height,
+                    pressed ? 0x080808U : window->is_ide ? 0x1B1B1BU : 0x101923U);
+                console_fill_rgb_rect(cx, cy, component->width, 2U,
+                    window->is_ide ? 0xA0A0A0U : 0x61A5E8U);
             } else {
-                console_fill_rgb_rect(cx, cy, component->width, component->height, 0x263646U);
+                console_fill_rgb_rect(cx, cy, component->width, component->height,
+                    pressed ? COMPONENT_PRESSED : window->is_ide ? 0x363636U : 0x263646U);
                 console_fill_rgb_rect(cx + component->width - 1U, cy + 5U, 1U,
                     component->height > 10U ? component->height - 10U : 0U, WINDOW_BORDER);
             }
@@ -1076,11 +1085,13 @@ static void draw_window(const GuiWindow* window) {
         }
         if (component->type == GUI_COMPONENT_TOOL) {
             console_set_rgb_clip(cx, cy, width, height);
+            if (pressed && component->text[0] != '\0')
+                console_fill_rgb_round_rect(cx, cy, component->width, component->height, 4U, COMPONENT_PRESSED);
             draw_text(component->text, cx + 7U, cy + 4U, 16U, DESKTOP_TEXT);
             console_reset_rgb_clip();
             continue;
         }
-        if (component->type == GUI_COMPONENT_BUTTON) background = COMPONENT_BUTTON;
+        if (component->type == GUI_COMPONENT_BUTTON) background = pressed ? COMPONENT_PRESSED : COMPONENT_BUTTON;
         else if (component->type == GUI_COMPONENT_INPUT) background = COMPONENT_INPUT;
         else if (component->type == GUI_COMPONENT_ROW) background = COMPONENT_ROW;
         console_set_rgb_clip(cx, cy, width, height);
@@ -1129,7 +1140,8 @@ static void draw_desktop(void) {
             draw_text("[ Next ]", desktop.width - 172U, desktop.height - 20U, 14U, DESKTOP_TEXT);
         }
         if (desktop.width >= 84U) {
-            console_fill_rgb_round_rect(desktop.width - 84U, desktop.height - 22U, STATUS_BUTTON_WIDTH, 20U, 4U, COMPONENT_BUTTON);
+            console_fill_rgb_round_rect(desktop.width - 84U, desktop.height - 22U, STATUS_BUTTON_WIDTH, 20U, 4U,
+                desktop.capture_kind == CAPTURE_CONSOLE && capture_hit() ? COMPONENT_PRESSED : COMPONENT_BUTTON);
             draw_text("Console", desktop.width - 78U, desktop.height - 20U, 14U, DESKTOP_TEXT);
         }
     }
@@ -1169,6 +1181,21 @@ static uint32_t component_at(const GuiWindow* window, uint32_t x, uint32_t y) {
                 window->y + CLIENT_Y + c->y, c->width, c->height)) return c->id;
     }
     return 0U;
+}
+
+static int capture_hit(void) {
+    GuiWindow* window;
+    if (desktop.capture_kind == CAPTURE_CONSOLE)
+        return desktop.width >= 84U && desktop.height > STATUS_ROW_HEIGHT
+            && in_rect(desktop.cursor_x, desktop.cursor_y, desktop.width - 84U,
+                desktop.height - STATUS_ROW_HEIGHT, STATUS_BUTTON_WIDTH, STATUS_ROW_HEIGHT);
+    if (desktop.capture_kind != CAPTURE_COMPONENT && desktop.capture_kind != CAPTURE_CLOSE) return 0;
+    window = find_window(desktop.capture_pid);
+    if (window == 0 || window_at(desktop.cursor_x, desktop.cursor_y) != window) return 0;
+    if (desktop.capture_kind == CAPTURE_CLOSE)
+        return in_rect(desktop.cursor_x, desktop.cursor_y, window->x + window->width - 26U,
+            window->y + 3U, 21U, 20U);
+    return component_at(window, desktop.cursor_x, desktop.cursor_y) == desktop.capture_id;
 }
 
 static void mouse_press(void) {
@@ -1279,6 +1306,7 @@ static void mouse_release(void) {
 static void mouse_event(const MouseEvent* event, int result) {
     int down = (event->buttons & MOUSE_BUTTON_LEFT) != 0U;
     int was_down = (desktop.buttons & MOUSE_BUTTON_LEFT) != 0U;
+    int was_captured = capture_hit();
     if (result < 0) {
         WARNING_LOG("desktop mouse event queue overflow");
         desktop.capture_kind = CAPTURE_NONE;
@@ -1325,6 +1353,7 @@ static void mouse_event(const MouseEvent* event, int result) {
         if (!down && was_down) mouse_release();
     }
     desktop.buttons = event->buttons;
+    if (was_captured != capture_hit()) desktop.dirty = 1;
 }
 
 static void apply_display_request(void) {

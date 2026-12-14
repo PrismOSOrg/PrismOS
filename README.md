@@ -277,7 +277,7 @@ uncompressed 24-bit or 32-bit BMP. Icons may be up to 256 pixels wide and 8192
 pixels tall; the desktop samples them to 16 by 16 pixels. Legacy 44-byte `ICON`
 metadata remains supported (the `assets/images/*.icon` files are hexadecimal
 encoded metadata), and packages without a valid icon use a generic file icon.
-The bundled task manager, file manager, and settings apps embed their respective
+The bundled desktop apps, including PrismIDE, embed their respective
 `assets/images/*.bmp` artwork. See the Makefile packaging rules.
 The older shell applications still use their existing built-in mechanism.
 

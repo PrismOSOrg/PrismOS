@@ -23,7 +23,7 @@ static void set_base(uint8_t* header, uint32_t file_size, uint32_t offset,
     put32(header + 30U, compression);
 }
 
-static void check_asset(const char* path) {
+static void check_asset(const char* path, uint32_t width, uint32_t height) {
     uint8_t header[BMP_READ_HEADER_SIZE];
     BmpImage image;
     FILE* file = fopen(path, "rb");
@@ -37,7 +37,7 @@ static void check_asset(const char* path) {
     header_size = (uint32_t)file_size < sizeof(header) ? (uint32_t)file_size : sizeof(header);
     assert(fread(header, 1U, header_size, file) == header_size);
     assert(bmp_parse(header, header_size, (uint32_t)file_size, &image) == 0);
-    assert(image.width == 32U && image.height == 32U);
+    assert(image.width == width && image.height == height);
     fclose(file);
 }
 
@@ -149,10 +149,11 @@ int main(void) {
         assert(bmp_rgb(&image, indexed1 + 62U, 1U) == 0xFFFFFFU);
     }
 
-    check_asset("assets/images/bmpview.bmp");
-    check_asset("assets/images/filemngr.bmp");
-    check_asset("assets/images/settings.bmp");
-    check_asset("assets/images/taskmngr.bmp");
-    check_asset("assets/images/terminal.bmp");
+    check_asset("assets/images/bmpview.bmp", 32U, 32U);
+    check_asset("assets/images/filemngr.bmp", 32U, 32U);
+    check_asset("assets/images/settings.bmp", 32U, 32U);
+    check_asset("assets/images/taskmngr.bmp", 32U, 32U);
+    check_asset("assets/images/terminal.bmp", 32U, 32U);
+    check_asset("assets/images/prismide.bmp", 16U, 16U);
     return 0;
 }

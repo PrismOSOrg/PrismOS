@@ -72,6 +72,7 @@ custom drawing API.
 | `string gui_text(int id)` | Return a VM string copy of a control's current text. An unknown ID is a runtime error, not an empty-string result. |
 | `int gui_wait()` | Suspend until an activation is available, then return its ID. Waiting does not consume the execution budget. |
 
+Buttons darken while pressed; releasing over the same button activates it.
 Click or use Tab and Shift+Tab to focus a field or button. Control text is limited to
 63 printable ASCII bytes. The window supports up to 10 controls and
 queues at most 16 outstanding activations. The functions returning `int`

@@ -23,7 +23,7 @@ QEMU_FLAGS=-boot order=d -cdrom $(BUILD)/os.iso \
 	-drive file=$(QEMU_DISK_IMAGE),format=$(QEMU_DISK_FORMAT),if=ide,index=0,media=disk \
 	-monitor none $(QEMU_DISPLAY_FLAGS)
 
-.PHONY: all run run-serial run-serial-log run-vhdx run-secondary run-net run-net-serial run-ac97 run-piano check-disk-unmounted mount-disk unmount-disk mount-vhdx unmount-vhdx prismcc new-builtin test-ttf test-mouse test-first-boot test-console-buffer test-gui-icon test-gui-cells test-gui-bitmap test-bmp test-pty test-terminal-session test-terminal-emulator test-filesystem-service test-prismcc-diagnostic clean mac-build-image mac-build mac-run-build
+.PHONY: all run run-serial run-serial-log run-vhdx run-secondary run-net run-net-serial run-ac97 run-piano check-disk-unmounted mount-disk unmount-disk mount-vhdx unmount-vhdx prismcc new-builtin test-ttf test-mouse test-first-boot test-console-buffer test-gui-icon test-gui-cells test-gui-bitmap test-gui-desktop-buttons test-bmp test-pty test-terminal-session test-terminal-emulator test-filesystem-service test-prismcc-diagnostic clean mac-build-image mac-build mac-run-build
 .DELETE_ON_ERROR:
 
 ifeq ($(HOST_OS),Darwin)
@@ -327,11 +327,8 @@ $(BUILD)/APPS/TERMINAL.APP: $(BUILD)/gui_terminal.bin assets/images/terminal.bmp
 $(BUILD)/APPS/BMPVIEW.APP: $(BUILD)/gui_bmp_viewer.bin assets/images/bmpview.bmp | $(BUILD)/APPS
 	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=open(sys.argv[3],'rb').read(); open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "assets/images/bmpview.bmp"
 
-$(BUILD)/prismide.bmp: tools/prismide_icon.py | $(BUILD)
-	python3 $< "$@"
-
-$(BUILD)/APPS/PRISMIDE.APP: $(BUILD)/gui_ide.bin $(BUILD)/prismide.bmp | $(BUILD)/APPS
-	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=open(sys.argv[3],'rb').read(); open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "$(BUILD)/prismide.bmp"
+$(BUILD)/APPS/PRISMIDE.APP: $(BUILD)/gui_ide.bin assets/images/prismide.bmp | $(BUILD)/APPS
+	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); icon=open(sys.argv[3],'rb').read(); icon[:2] == b'BM' or sys.exit('PrismIDE icon must be a BMP, not a renamed image'); open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,2,0,len(data),20+len(data))+data+icon)" "$<" "$@" "assets/images/prismide.bmp"
 
 $(BUILD)/APPS/SHELL.APP: $(BUILD)/terminal_shell.bin | $(BUILD)/APPS
 	python3 -c "import struct,sys; data=open(sys.argv[1],'rb').read(); open(sys.argv[2],'wb').write(struct.pack('<IHHIII',0x50524953,1,4,0,len(data),0)+data)" "$<" "$@"
@@ -403,6 +400,12 @@ $(BUILD)/gui_bitmap_test: tests/gui_bitmap_test.c src/apps/gui_bitmap.c src/apps
 
 test-gui-bitmap: $(BUILD)/gui_bitmap_test
 	$(BUILD)/gui_bitmap_test
+
+$(BUILD)/gui_desktop_buttons_test: tests/gui_desktop_buttons_test.c src/apps/gui_desktop.c src/apps/gui_protocol.h src/apps/gui_icon.c src/apps/bmp.c | $(BUILD)
+	$(HOST_CC) $(if $(filter Darwin,$(HOST_OS)),-arch x86_64) -std=c11 -O2 -Wall -Wextra -fno-builtin -ffunction-sections -fdata-sections -Isrc tests/gui_desktop_buttons_test.c src/apps/gui_icon.c src/apps/bmp.c -Xlinker $(if $(filter Darwin,$(HOST_OS)),-dead_strip,--gc-sections) -o $@
+
+test-gui-desktop-buttons: $(BUILD)/gui_desktop_buttons_test
+	$(BUILD)/gui_desktop_buttons_test
 
 $(BUILD)/bmp_test: tests/bmp_test.c src/apps/bmp.c src/apps/bmp.h | $(BUILD)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/bmp_test.c src/apps/bmp.c -o $@
