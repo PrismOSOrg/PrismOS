@@ -137,6 +137,19 @@ int main(void) {
     assert(color_at(window, x, y) == COMPONENT_PRESSED);
     desktop.capture_kind = CAPTURE_NONE;
 
+    *button = (GuiComponent){GUI_COMPONENT_FILE_ROW, 100U, 10U, 10U, 508U, 20U,
+        "DDOCS        --"};
+    assert(valid_scene(&window->scene, window));
+    assert(color_at(window, x, y) == 0x303030U);
+    assert(color_at(window, window->x + CLIENT_X + 18U,
+        window->y + CLIENT_Y + 20U) == 0xF5C45EU);
+    button->type = GUI_COMPONENT_FILE_ROW_SELECTED;
+    assert(color_at(window, x, y) == 0x285578U);
+    button->type = GUI_COMPONENT_FILE_HEADER;
+    button->id = 0U;
+    assert(valid_scene(&window->scene, window));
+    assert(component_at(window, x, y) == 0U);
+
     desktop.cursor_x = window->x + window->width - 20U;
     desktop.cursor_y = window->y + 8U;
     mouse_press();

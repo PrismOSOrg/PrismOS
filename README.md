@@ -229,11 +229,14 @@ button to terminate an application. Use the **Console** button to return to the
 shell (this closes desktop applications); run `desktop` in the shell to reopen
 the desktop. Escape does not exit the desktop. Other files and
 folders can be browsed with File Manager, rather than opened directly from the
-desktop. File Manager has a path bar, file list with type and size, and
-toolbar actions for opening, creating, renaming, deleting, and refreshing
+desktop. File Manager shows the current location and an icon-based list with
+name, type, and size columns. Click an item to select it, then use Open or
+Enter; Up or Backspace returns to the parent folder. Arrow keys move the
+selection, including between pages; Previous and Next browse longer lists.
+The toolbar provides actions for creating, renaming, deleting, and refreshing
 entries. Select a file and use Cut/Copy/Paste or Ctrl+X/C/V to move or copy
-files between folders; directory transfers are not supported. Enter opens the
-selected item, and Ctrl+R refreshes the current folder. New files are created
+files between folders; directory transfers are not supported. Ctrl+R refreshes
+the current folder. New files are created
 empty; use `edit <path>` in the shell to edit text. Delete requires
 confirmation, and folders must be empty. Filenames use FAT32 8.3 format.
 File Manager previews at most 256 bytes, with non-printable bytes shown as dots.
@@ -252,6 +255,9 @@ valid existing files. Existing disks do not need to be rebuilt; invalid bundled
 packages are repaired from the boot media at startup. Once `/DESKTOP` exists,
 deleting an app does not reinstall it automatically; copy a package from the
 boot media's `boot/apps` directory or `build/APPS` to restore it.
+To use an updated File Manager on an existing disk, copy the new
+`FILEMNGR.APP` to `/DESKTOP`, replacing the installed copy; valid packages are
+not upgraded automatically.
 Task Manager opens an app by its lowercase filename stem, searching `/DESKTOP`
 then `/APPS`, and lists desktop applications rather than kernel activities or
 resident drivers.

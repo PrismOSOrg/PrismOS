@@ -4,8 +4,9 @@
 enum { DIALOG_NONE, DIALOG_NEW, DIALOG_RENAME };
 enum {
     BUTTON_UP = 1, BUTTON_OPEN, BUTTON_NEW, BUTTON_CUT, BUTTON_COPY, BUTTON_PASTE,
-    BUTTON_RENAME, BUTTON_DELETE, BUTTON_REFRESH, ROW_FIRST = 100,
-    INPUT_NAME = 20, CREATE_FILE, CREATE_FOLDER, CANCEL_DIALOG, APPLY_RENAME
+    BUTTON_RENAME, BUTTON_DELETE, BUTTON_REFRESH,
+    INPUT_NAME = 20, CREATE_FILE, CREATE_FOLDER, CANCEL_DIALOG, APPLY_RENAME,
+    PAGE_PREVIOUS = 30, PAGE_NEXT, ROW_FIRST = 100
 };
 
 typedef struct {
@@ -16,17 +17,30 @@ typedef struct {
     char clipboard[GUI_PATH_MAX];
     char message[GUI_TEXT_MAX];
     uint32_t selected_row;
-    int selected_valid, input_active, viewing, confirm_delete, dialog, clipboard_cut;
+    int selected_valid, input_active, viewing, confirm_delete, dialog, clipboard_cut, load_failed;
 } FileManager;
 
 static int refresh(FileManager* state) {
     state->selected_valid = 0;
     state->confirm_delete = 0;
     if (gui_call(GUI_SERVICE_DIRECTORY, &state->directory, 0U) != 0) {
+        state->load_failed = 1;
         state->directory.count = 0U;
         state->directory.total = 0U;
         gui_copy(state->message, "Cannot read this folder.", sizeof(state->message));
         return -1;
+    }
+    if (state->directory.offset != 0U && state->directory.offset >= state->directory.total) {
+        state->directory.offset = state->directory.total == 0U ? 0U
+            : ((state->directory.total - 1U) / GUI_FILES_PER_PAGE) * GUI_FILES_PER_PAGE;
+        if (gui_call(GUI_SERVICE_DIRECTORY, &state->directory, 0U) != 0) {
+            state->load_failed = 1;
+            state->directory.count = 0U;
+            state->directory.total = 0U;
+            gui_copy(state->message, "Cannot read this folder.", sizeof(state->message));
+            return -1;
+        }
+        state->load_failed = 0;
     }
     return 0;
 }
@@ -58,58 +72,110 @@ static void show_size(char* output, uint32_t size) {
     gui_append(output, " B", GUI_TEXT_MAX);
 }
 
+static int has_extension(const char* name, const char* extension) {
+    uint32_t length = 0U;
+    while (name[length] != '\0') length++;
+    if (length < 4U || name[length - 4U] != '.') return 0;
+    for (uint32_t i = 0U; i < 3U; i++) {
+        char c = name[length - 3U + i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if (c != extension[i]) return 0;
+    }
+    return 1;
+}
+
+static void row_text(char* text, const GuiFileEntry* entry) {
+    uint32_t length = 1U;
+    text[0] = entry->directory ? 'D' : has_extension(entry->name, "APP") ? 'A'
+        : has_extension(entry->name, "BMP") ? 'I' : 'F';
+    while (length <= 12U && entry->name[length - 1U] != '\0') {
+        text[length] = entry->name[length - 1U];
+        length++;
+    }
+    while (length <= 12U) text[length++] = ' ';
+    text[length] = '\0';
+    if (entry->directory) gui_append(text, "--", GUI_TEXT_MAX);
+    else {
+        char size[GUI_TEXT_MAX];
+        show_size(size, entry->size);
+        gui_append(text, size, GUI_TEXT_MAX);
+    }
+}
+
+static void location_text(char* text, const char* path) {
+    uint32_t length = 0U;
+    while (path[length] != '\0') length++;
+    gui_copy(text, "Location: ", GUI_TEXT_MAX);
+    if (length > 32U) {
+        gui_append(text, "...", GUI_TEXT_MAX);
+        path += length - 32U;
+    }
+    gui_append(text, path, GUI_TEXT_MAX);
+}
+
 static void render(FileManager* state) {
     GuiScene scene;
-    char line[GUI_TEXT_MAX], size[GUI_TEXT_MAX];
+    char line[GUI_TEXT_MAX], number[11];
     gui_clear(&scene, sizeof(scene));
-    gui_component(&scene, GUI_COMPONENT_LABEL, 0U, 10U, 8U, 420U, 24U,
-        state->viewing ? state->file.path : state->directory.path);
-    gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_UP, 440U, 7U, 62U, 27U,
-        state->viewing ? "Back" : "Up");
+    if (state->dialog == DIALOG_NONE)
+        gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_UP, 8U, 5U, 54U, 27U,
+            state->viewing ? "Back" : "Up");
+    location_text(line, state->viewing ? state->file.path : state->directory.path);
+    gui_component(&scene, GUI_COMPONENT_LABEL, 0U, 70U, 8U, 360U, 22U, line);
+    if (!state->viewing && state->dialog == DIALOG_NONE)
+        gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_REFRESH, 436U, 5U, 80U, 27U, "Refresh");
 
     if (!state->viewing) {
         if (state->dialog == DIALOG_NONE) {
-            gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_OPEN, 8U, 38U, 54U, 28U, "Open");
-            gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_NEW, 66U, 38U, 54U, 28U, "New");
-            gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_CUT, 124U, 38U, 44U, 28U, "Cut");
-            gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_COPY, 172U, 38U, 50U, 28U, "Copy");
-            gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_PASTE, 226U, 38U, 54U, 28U, "Paste");
-            gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_RENAME, 284U, 38U, 62U, 28U, "Rename");
-            gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_DELETE, 350U, 38U, 62U, 28U,
+            gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_OPEN, 8U, 40U, 58U, 27U, "Open");
+            gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_NEW, 70U, 40U, 54U, 27U, "New");
+            gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_CUT, 128U, 40U, 44U, 27U, "Cut");
+            gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_COPY, 176U, 40U, 54U, 27U, "Copy");
+            gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_PASTE, 234U, 40U, 58U, 27U, "Paste");
+            gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_RENAME, 296U, 40U, 74U, 27U, "Rename");
+            gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_DELETE, 374U, 40U, 88U, 27U,
                 state->confirm_delete ? "Confirm" : "Delete");
-            gui_component(&scene, GUI_COMPONENT_BUTTON, BUTTON_REFRESH, 416U, 38U, 86U, 28U, "Refresh");
         } else {
-            gui_component(&scene, GUI_COMPONENT_INPUT, INPUT_NAME, 8U, 38U, 218U, 28U, state->name);
+            gui_component(&scene, GUI_COMPONENT_INPUT, INPUT_NAME, 8U, 40U, 218U, 27U, state->name);
             if (state->dialog == DIALOG_NEW) {
-                gui_component(&scene, GUI_COMPONENT_BUTTON, CREATE_FILE, 232U, 38U, 92U, 28U, "Create file");
-                gui_component(&scene, GUI_COMPONENT_BUTTON, CREATE_FOLDER, 330U, 38U, 100U, 28U, "Create folder");
-                gui_component(&scene, GUI_COMPONENT_BUTTON, CANCEL_DIALOG, 436U, 38U, 66U, 28U, "Cancel");
+                gui_component(&scene, GUI_COMPONENT_BUTTON, CREATE_FILE, 232U, 40U, 92U, 27U, "Create file");
+                gui_component(&scene, GUI_COMPONENT_BUTTON, CREATE_FOLDER, 330U, 40U, 110U, 27U, "Create folder");
+                gui_component(&scene, GUI_COMPONENT_BUTTON, CANCEL_DIALOG, 446U, 40U, 70U, 27U, "Cancel");
             } else {
-                gui_component(&scene, GUI_COMPONENT_BUTTON, APPLY_RENAME, 232U, 38U, 110U, 28U, "Save name");
-                gui_component(&scene, GUI_COMPONENT_BUTTON, CANCEL_DIALOG, 350U, 38U, 72U, 28U, "Cancel");
+                gui_component(&scene, GUI_COMPONENT_BUTTON, APPLY_RENAME, 232U, 40U, 110U, 27U, "Save name");
+                gui_component(&scene, GUI_COMPONENT_BUTTON, CANCEL_DIALOG, 350U, 40U, 72U, 27U, "Cancel");
             }
         }
 
-        gui_component(&scene, GUI_COMPONENT_LABEL, 0U, 12U, 72U, 490U, 18U,
-            "NAME                                              TYPE         SIZE");
+        gui_copy(line, "Name (", sizeof(line));
+        if (state->directory.count != 0U) {
+            gui_number(number, state->directory.offset + 1U);
+            gui_append(line, number, sizeof(line));
+            gui_append(line, "-", sizeof(line));
+            gui_number(number, state->directory.offset + state->directory.count);
+            gui_append(line, number, sizeof(line));
+            gui_append(line, " of ", sizeof(line));
+        }
+        gui_number(number, state->directory.total);
+        gui_append(line, number, sizeof(line));
+        gui_append(line, ")", sizeof(line));
+        gui_component(&scene, GUI_COMPONENT_FILE_HEADER, 0U, 8U, 77U, 508U, 20U, line);
         for (uint32_t i = 0U; i < state->directory.count; i++) {
             const GuiFileEntry* entry = &state->directory.entries[i];
-            gui_copy(line, state->selected_valid && state->selected_row == i ? "> " : "  ", sizeof(line));
-            gui_append(line, entry->name, sizeof(line));
-            gui_append(line, entry->directory ? "                  Folder" : "                  File", sizeof(line));
-            if (entry->directory) gui_append(line, "             --", sizeof(line));
-            else {
-                show_size(size, entry->size);
-                gui_append(line, "             ", sizeof(line));
-                gui_append(line, size, sizeof(line));
-            }
-            gui_component(&scene, GUI_COMPONENT_ROW, ROW_FIRST + i, 10U,
-                (uint16_t)(92U + i * 22U), 492U, 20U, line);
+            row_text(line, entry);
+            gui_component(&scene, state->selected_valid && state->selected_row == i
+                ? GUI_COMPONENT_FILE_ROW_SELECTED : GUI_COMPONENT_FILE_ROW, ROW_FIRST + i, 8U,
+                (uint16_t)(101U + i * 20U), 508U, 20U, line);
         }
-        gui_component(&scene, GUI_COMPONENT_BUTTON, 30U, 10U, 318U, 64U, 27U, "Previous");
-        gui_component(&scene, GUI_COMPONENT_BUTTON, 31U, 80U, 318U, 64U, 27U, "Next");
-        gui_component(&scene, GUI_COMPONENT_LABEL, 0U, 154U, 321U, 348U, 22U, state->message);
+        if (state->directory.total == 0U && !state->load_failed)
+            gui_component(&scene, GUI_COMPONENT_LABEL, 0U, 38U, 130U, 300U, 22U, "This folder is empty.");
+        if (state->directory.offset > 0U)
+            gui_component(&scene, GUI_COMPONENT_BUTTON, PAGE_PREVIOUS, 344U, 309U, 86U, 25U, "Previous");
+        if (state->directory.offset + state->directory.count < state->directory.total)
+            gui_component(&scene, GUI_COMPONENT_BUTTON, PAGE_NEXT, 436U, 309U, 80U, 25U, "Next");
+        gui_component(&scene, GUI_COMPONENT_LABEL, 0U, 8U, 337U, 508U, 20U, state->message);
     } else {
+        gui_component(&scene, GUI_COMPONENT_LABEL, 0U, 12U, 44U, 490U, 22U, "File preview");
         for (uint32_t row = 0U; row < 9U; row++) {
             uint32_t start = row * 30U, n = 0U;
             if (start >= state->file.size) break;
@@ -121,57 +187,61 @@ static void render(FileManager* state) {
             gui_component(&scene, GUI_COMPONENT_LABEL, 0U, 12U, (uint16_t)(78U + row * 26U),
                 490U, 22U, line);
         }
-        gui_component(&scene, GUI_COMPONENT_LABEL, 0U, 12U, 326U, 490U, 22U, state->message);
+        gui_component(&scene, GUI_COMPONENT_LABEL, 0U, 12U, 337U, 490U, 20U, state->message);
     }
     (void)gui_call(GUI_SERVICE_PRESENT, &scene, 0U);
 }
 
+static int navigate_to(FileManager* state, const char* path) {
+    GuiDirectory next;
+    gui_clear(&next, sizeof(next));
+    gui_copy(next.path, path, sizeof(next.path));
+    if (gui_call(GUI_SERVICE_DIRECTORY, &next, 0U) != 0) {
+        gui_copy(state->message, "Cannot open this folder.", sizeof(state->message));
+        return -1;
+    }
+    state->directory = next;
+    state->selected_valid = 0;
+    state->confirm_delete = 0;
+    state->load_failed = 0;
+    state->viewing = 0;
+    gui_copy(state->message, "Select an item, then press Open or Enter.", sizeof(state->message));
+    return 0;
+}
+
 static void go_up(FileManager* state) {
+    char path[GUI_PATH_MAX];
     uint32_t length = 0U;
-    while (state->directory.path[length] != '\0') length++;
-    while (length > 1U && state->directory.path[length - 1U] != '/') length--;
+    gui_copy(path, state->directory.path, sizeof(path));
+    while (path[length] != '\0') length++;
+    while (length > 1U && path[length - 1U] != '/') length--;
     if (length > 1U) length--;
-    state->directory.path[length] = '\0';
-    state->directory.offset = 0U;
-    refresh(state);
+    path[length] = '\0';
+    (void)navigate_to(state, path);
 }
 
 static void open_selected(FileManager* state) {
     char path[GUI_PATH_MAX];
-    uint32_t name_length = 0U;
-    if (!state->selected_valid || child_path(path, state->directory.path, state->selected.name) != 0) {
+    if (!state->selected_valid) {
         gui_copy(state->message, "Select an item to open.", sizeof(state->message));
         return;
     }
+    if (child_path(path, state->directory.path, state->selected.name) != 0) {
+        gui_copy(state->message, "Selected item path is too long.", sizeof(state->message));
+        return;
+    }
     if (state->selected.directory) {
-        GuiDirectory next;
-        gui_clear(&next, sizeof(next));
-        gui_copy(next.path, path, sizeof(next.path));
-        if (gui_call(GUI_SERVICE_DIRECTORY, &next, 0U) != 0) {
-            gui_copy(state->message, "Cannot open this folder.", sizeof(state->message));
-        } else {
-            state->directory = next;
-            state->selected_valid = 0;
-            state->confirm_delete = 0;
-            gui_copy(state->message, "Folder opened.", sizeof(state->message));
-        }
+        (void)navigate_to(state, path);
         return;
     }
 
-    while (state->selected.name[name_length] != '\0') name_length++;
-    if (name_length >= 4U && state->selected.name[name_length - 4U] == '.'
-        && state->selected.name[name_length - 3U] == 'A'
-        && state->selected.name[name_length - 2U] == 'P'
-        && state->selected.name[name_length - 1U] == 'P') {
+    if (has_extension(state->selected.name, "APP")) {
         if (gui_call(GUI_SERVICE_TASK_OPEN_PATH, path, 0U) == 0)
             gui_copy(state->message, "Application opened.", sizeof(state->message));
         else gui_copy(state->message, "Cannot open this application.", sizeof(state->message));
         return;
     }
-    if (name_length >= 4U && state->selected.name[name_length - 4U] == '.'
-        && state->selected.name[name_length - 3U] == 'B'
-        && state->selected.name[name_length - 2U] == 'M'
-        && state->selected.name[name_length - 1U] == 'P') {
+    if (has_extension(state->selected.name, "BMP")) {
         if (gui_call(GUI_SERVICE_OPEN_FILE, path, 0U) == 0)
             gui_copy(state->message, "Image opened.", sizeof(state->message));
         else gui_copy(state->message, "Cannot open this image.", sizeof(state->message));
@@ -191,7 +261,7 @@ static void open_selected(FileManager* state) {
 
 static void open_new_dialog(FileManager* state) {
     state->dialog = DIALOG_NEW;
-    state->input_active = 0;
+    state->input_active = 1;
     state->name[0] = '\0';
     state->confirm_delete = 0;
     gui_copy(state->message, "Names must use FAT 8.3 format.", sizeof(state->message));
@@ -221,7 +291,7 @@ static void open_rename_dialog(FileManager* state) {
         return;
     }
     state->dialog = DIALOG_RENAME;
-    state->input_active = 0;
+    state->input_active = 1;
     gui_copy(state->name, state->selected.name, sizeof(state->name));
     state->confirm_delete = 0;
     gui_copy(state->message, "Enter a new 8.3 name.", sizeof(state->message));
@@ -304,6 +374,7 @@ static void delete_selected(FileManager* state) {
         gui_copy(state->message, "Selected item path is too long.", sizeof(state->message));
         return;
     }
+    state->confirm_delete = 0;
     int result = gui_call(state->selected.directory ? GUI_SERVICE_DELETE_DIRECTORY : GUI_SERVICE_DELETE_FILE,
         path, 0U);
     if (result != 0) {
@@ -318,7 +389,38 @@ static void cancel_dialog(FileManager* state) {
     state->dialog = DIALOG_NONE;
     state->input_active = 0;
     state->name[0] = '\0';
-    gui_copy(state->message, "Ready.", sizeof(state->message));
+    gui_copy(state->message, "Select an item, then press Open or Enter.", sizeof(state->message));
+}
+
+static void select_row(FileManager* state, uint32_t row) {
+    if (row >= state->directory.count) return;
+    state->selected_row = row;
+    state->selected = state->directory.entries[row];
+    state->selected_valid = 1;
+    state->confirm_delete = 0;
+    state->input_active = 0;
+    gui_copy(state->message, "Selected: ", sizeof(state->message));
+    gui_append(state->message, state->selected.name, sizeof(state->message));
+    gui_append(state->message, "  |  Enter to open", sizeof(state->message));
+}
+
+static int change_page(FileManager* state, int forward) {
+    if (forward) {
+        if (state->directory.offset + state->directory.count >= state->directory.total) return 0;
+        state->directory.offset += GUI_FILES_PER_PAGE;
+    } else {
+        if (state->directory.offset == 0U) return 0;
+        state->directory.offset = state->directory.offset > GUI_FILES_PER_PAGE
+            ? state->directory.offset - GUI_FILES_PER_PAGE : 0U;
+    }
+    if (refresh(state) != 0) return 0;
+    gui_copy(state->message, "Select an item, then press Open or Enter.", sizeof(state->message));
+    return 1;
+}
+
+static void leave_preview(FileManager* state) {
+    state->viewing = 0;
+    gui_copy(state->message, "Select an item, then press Open or Enter.", sizeof(state->message));
 }
 
 static void handle_key(FileManager* state, const GuiEvent* event) {
@@ -327,7 +429,7 @@ static void handle_key(FileManager* state, const GuiEvent* event) {
     char lower = event->character >= 'A' && event->character <= 'Z'
         ? (char)(event->character - 'A' + 'a') : event->character;
     if (state->viewing) {
-        if (key == KEY_EVENT_CHARACTER && event->character == 27) state->viewing = 0;
+        if (key == KEY_EVENT_CHARACTER && event->character == 27) leave_preview(state);
         return;
     }
     if (state->input_active && state->dialog != DIALOG_NONE) {
@@ -345,15 +447,70 @@ static void handle_key(FileManager* state, const GuiEvent* event) {
         } else if (key == KEY_EVENT_CHARACTER && event->character == 27) cancel_dialog(state);
         return;
     }
+    if (state->confirm_delete && key != KEY_EVENT_DELETE
+        && !(key == KEY_EVENT_CHARACTER && event->character == 27)) {
+        state->confirm_delete = 0;
+        gui_copy(state->message, "Deletion cancelled.", sizeof(state->message));
+    }
     if (key == KEY_EVENT_COPY) (void)set_clipboard(state, 0);
     else if (key == KEY_EVENT_PASTE) paste_file(state);
     else if (key == KEY_EVENT_CHARACTER && ctrl && lower == 'x') (void)set_clipboard(state, 1);
     else if (key == KEY_EVENT_CHARACTER && ctrl && lower == 'n') open_new_dialog(state);
-    else if (key == KEY_EVENT_CHARACTER && ctrl && lower == 'r') (void)refresh(state);
+    else if (key == KEY_EVENT_CHARACTER && ctrl && lower == 'r') {
+        if (refresh(state) == 0) gui_copy(state->message, "Folder refreshed.", sizeof(state->message));
+    }
+    else if (key == KEY_EVENT_UP) {
+        if (!state->selected_valid) select_row(state, 0U);
+        else if (state->selected_row > 0U) select_row(state, state->selected_row - 1U);
+        else if (change_page(state, 0) && state->directory.count > 0U)
+            select_row(state, state->directory.count - 1U);
+    } else if (key == KEY_EVENT_DOWN) {
+        if (!state->selected_valid) select_row(state, 0U);
+        else if (state->selected_row + 1U < state->directory.count)
+            select_row(state, state->selected_row + 1U);
+        else if (change_page(state, 1)) select_row(state, 0U);
+    }
+    else if (key == KEY_EVENT_BACKSPACE) go_up(state);
     else if (key == KEY_EVENT_ENTER) open_selected(state);
     else if (key == KEY_EVENT_DELETE) delete_selected(state);
     else if (key == KEY_EVENT_CHARACTER && event->character == 27 && state->dialog != DIALOG_NONE)
         cancel_dialog(state);
+    else if (key == KEY_EVENT_CHARACTER && event->character == 27 && state->confirm_delete) {
+        state->confirm_delete = 0;
+        gui_copy(state->message, "Deletion cancelled.", sizeof(state->message));
+    }
+}
+
+static void handle_click(FileManager* state, uint32_t id) {
+    if (state->dialog != DIALOG_NONE) {
+        if (id == INPUT_NAME) state->input_active = 1;
+        else if (id == CANCEL_DIALOG) cancel_dialog(state);
+        else if (state->dialog == DIALOG_NEW && id == CREATE_FILE) create_entry(state, 0);
+        else if (state->dialog == DIALOG_NEW && id == CREATE_FOLDER) create_entry(state, 1);
+        else if (state->dialog == DIALOG_RENAME && id == APPLY_RENAME) rename_selected(state);
+        return;
+    }
+    if (state->confirm_delete && id != BUTTON_DELETE) {
+        state->confirm_delete = 0;
+        gui_copy(state->message, "Deletion cancelled.", sizeof(state->message));
+    }
+    if (id == BUTTON_UP) {
+        if (state->viewing) leave_preview(state);
+        else go_up(state);
+    } else if (state->viewing) return;
+    else if (id == BUTTON_OPEN) open_selected(state);
+    else if (id == BUTTON_NEW) open_new_dialog(state);
+    else if (id == BUTTON_CUT) (void)set_clipboard(state, 1);
+    else if (id == BUTTON_COPY) (void)set_clipboard(state, 0);
+    else if (id == BUTTON_PASTE) paste_file(state);
+    else if (id == BUTTON_RENAME) open_rename_dialog(state);
+    else if (id == BUTTON_DELETE) delete_selected(state);
+    else if (id == BUTTON_REFRESH) {
+        if (refresh(state) == 0) gui_copy(state->message, "Folder refreshed.", sizeof(state->message));
+    } else if (id == PAGE_PREVIOUS) (void)change_page(state, 0);
+    else if (id == PAGE_NEXT) (void)change_page(state, 1);
+    else if (id >= ROW_FIRST && id - ROW_FIRST < state->directory.count)
+        select_row(state, id - ROW_FIRST);
 }
 
 __attribute__((section(".entry"), noreturn))
@@ -362,44 +519,14 @@ void _start(void) {
     GuiEvent event;
     gui_clear(&state, sizeof(state));
     gui_copy(state.directory.path, "/", sizeof(state.directory.path));
-    gui_copy(state.message, "Select an item. Enter opens; Ctrl+C/X/V copy, cut, paste.", sizeof(state.message));
+    gui_copy(state.message, "Select an item, then press Open or Enter.", sizeof(state.message));
     refresh(&state);
     render(&state);
     for (;;) {
         int result = gui_call(GUI_SERVICE_POLL, &event, 0U);
         if (result > 0) {
             if (event.type == GUI_EVENT_CLICK) {
-                if (event.id == BUTTON_UP) {
-                    if (state.viewing) state.viewing = 0;
-                    else go_up(&state);
-                } else if (!state.viewing && event.id == BUTTON_OPEN) open_selected(&state);
-                else if (!state.viewing && event.id == BUTTON_NEW) open_new_dialog(&state);
-                else if (!state.viewing && event.id == BUTTON_CUT) (void)set_clipboard(&state, 1);
-                else if (!state.viewing && event.id == BUTTON_COPY) (void)set_clipboard(&state, 0);
-                else if (!state.viewing && event.id == BUTTON_PASTE) paste_file(&state);
-                else if (!state.viewing && event.id == BUTTON_RENAME) open_rename_dialog(&state);
-                else if (!state.viewing && event.id == BUTTON_DELETE) delete_selected(&state);
-                else if (!state.viewing && event.id == BUTTON_REFRESH) (void)refresh(&state);
-                else if (!state.viewing && event.id == CREATE_FILE) create_entry(&state, 0);
-                else if (!state.viewing && event.id == CREATE_FOLDER) create_entry(&state, 1);
-                else if (!state.viewing && event.id == APPLY_RENAME) rename_selected(&state);
-                else if (!state.viewing && event.id == CANCEL_DIALOG) cancel_dialog(&state);
-                else if (!state.viewing && event.id == INPUT_NAME) state.input_active = 1;
-                else if (!state.viewing && event.id == 30U && state.directory.offset > 0U) {
-                    state.directory.offset -= GUI_FILES_PER_PAGE;
-                    (void)refresh(&state);
-                } else if (!state.viewing && event.id == 31U
-                    && state.directory.offset + state.directory.count < state.directory.total) {
-                    state.directory.offset += GUI_FILES_PER_PAGE;
-                    (void)refresh(&state);
-                } else if (!state.viewing && event.id >= ROW_FIRST
-                    && event.id - ROW_FIRST < state.directory.count) {
-                    state.selected_row = event.id - ROW_FIRST;
-                    state.selected = state.directory.entries[state.selected_row];
-                    state.selected_valid = 1;
-                    state.confirm_delete = 0;
-                    state.input_active = 0;
-                }
+                handle_click(&state, event.id);
             } else if (event.type == GUI_EVENT_KEY) {
                 handle_key(&state, &event);
             }

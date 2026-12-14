@@ -472,9 +472,9 @@ static int valid_scene(const GuiScene* scene, const GuiWindow* window) {
     if (scene->count > GUI_COMPONENT_MAX) return 0;
     for (uint32_t i = 0U; i < scene->count; i++) {
         const GuiComponent* c = &scene->components[i];
-        if (c->type < GUI_COMPONENT_LABEL || c->type > GUI_COMPONENT_BITMAP
+        if (c->type < GUI_COMPONENT_LABEL || c->type > GUI_COMPONENT_FILE_HEADER
             || (c->type != GUI_COMPONENT_LABEL && c->type != GUI_COMPONENT_CELLS
-                && c->type != GUI_COMPONENT_BITMAP && c->id == 0U)
+                && c->type != GUI_COMPONENT_BITMAP && c->type != GUI_COMPONENT_FILE_HEADER && c->id == 0U)
             || c->width == 0U || c->height == 0U
             || c->x >= client_width || c->y >= client_height
             || c->width > client_width - c->x || c->height > client_height - c->y
@@ -1091,6 +1091,67 @@ static void draw_window(const GuiWindow* window) {
             console_reset_rgb_clip();
             continue;
         }
+        if (component->type == GUI_COMPONENT_FILE_HEADER) {
+            if (width > 30U) {
+                console_set_rgb_clip(cx + 30U, cy, width - 30U < 200U ? width - 30U : 200U, height);
+                draw_text(component->text, cx + 30U, cy + 2U, 16U, DESKTOP_TEXT);
+            }
+            if (width > 242U) {
+                console_set_rgb_clip(cx + 242U, cy, width - 242U < 130U ? width - 242U : 130U, height);
+                draw_text("Type", cx + 242U, cy + 2U, 16U, DESKTOP_TEXT);
+            }
+            if (width > 385U) {
+                console_set_rgb_clip(cx + 385U, cy, width - 385U, height);
+                draw_text("Size", cx + 385U, cy + 2U, 16U, DESKTOP_TEXT);
+            }
+            console_reset_rgb_clip();
+            continue;
+        }
+        if (component->type == GUI_COMPONENT_FILE_ROW
+            || component->type == GUI_COMPONENT_FILE_ROW_SELECTED) {
+            char name[13];
+            uint32_t length = 0U;
+            int has_size;
+            const char* type = "File";
+            char kind = component->text[0];
+            while (kind != '\0' && length < 12U && component->text[1U + length] != '\0') {
+                name[length] = component->text[1U + length];
+                length++;
+            }
+            has_size = length == 12U;
+            while (length > 0U && name[length - 1U] == ' ') length--;
+            name[length] = '\0';
+            console_set_rgb_clip(cx, cy, width, height);
+            console_fill_rgb_rect(cx, cy, width, height,
+                component->type == GUI_COMPONENT_FILE_ROW_SELECTED ? 0x285578U
+                    : pressed ? COMPONENT_PRESSED : 0x303030U);
+            if (kind == 'D') {
+                type = "Folder";
+                console_fill_rgb_rect(cx + 7U, cy + 5U, 7U, 3U, 0xE8B34BU);
+                console_fill_rgb_rect(cx + 7U, cy + 8U, 16U, 10U, 0xF5C45EU);
+            } else {
+                uint32_t color = kind == 'A' ? 0x76B7E8U : kind == 'I' ? 0x84C99BU : 0xCBD5DFU;
+                if (kind == 'A') type = "Application";
+                else if (kind == 'I') type = "Image";
+                console_fill_rgb_rect(cx + 9U, cy + 3U, 12U, 15U, color);
+                console_fill_rgb_rect(cx + 11U, cy + 7U, 8U, 2U, 0x40556BU);
+                console_fill_rgb_rect(cx + 11U, cy + 11U, 8U, 2U, 0x40556BU);
+            }
+            if (width > 30U) {
+                console_set_rgb_clip(cx + 30U, cy, width - 30U < 200U ? width - 30U : 200U, height);
+                draw_text(name, cx + 30U, cy + 2U, 16U, DESKTOP_TEXT);
+            }
+            if (width > 242U) {
+                console_set_rgb_clip(cx + 242U, cy, width - 242U < 130U ? width - 242U : 130U, height);
+                draw_text(type, cx + 242U, cy + 2U, 16U, DESKTOP_TEXT);
+            }
+            if (width > 385U && has_size) {
+                console_set_rgb_clip(cx + 385U, cy, width - 385U, height);
+                draw_text(component->text + 13U, cx + 385U, cy + 2U, 16U, DESKTOP_TEXT);
+            }
+            console_reset_rgb_clip();
+            continue;
+        }
         if (component->type == GUI_COMPONENT_BUTTON) background = pressed ? COMPONENT_PRESSED : COMPONENT_BUTTON;
         else if (component->type == GUI_COMPONENT_INPUT) background = COMPONENT_INPUT;
         else if (component->type == GUI_COMPONENT_ROW) background = COMPONENT_ROW;
@@ -1177,7 +1238,8 @@ static uint32_t component_at(const GuiWindow* window, uint32_t x, uint32_t y) {
     const GuiScene* scene = window->vm != 0 ? &window->vm->ui.scene : &window->scene;
     for (uint32_t i = scene->count; i > 0U; i--) {
         const GuiComponent* c = &scene->components[i - 1U];
-        if (c->type != GUI_COMPONENT_LABEL && in_rect(x, y, window->x + CLIENT_X + c->x,
+        if (c->type != GUI_COMPONENT_LABEL && c->type != GUI_COMPONENT_FILE_HEADER
+            && in_rect(x, y, window->x + CLIENT_X + c->x,
                 window->y + CLIENT_Y + c->y, c->width, c->height)) return c->id;
     }
     return 0U;
