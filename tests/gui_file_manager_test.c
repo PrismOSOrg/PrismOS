@@ -17,6 +17,7 @@ int gui_call(uint32_t operation, void* value, uint32_t extra) {
         return 0;
     }
     if (operation == GUI_SERVICE_DIRECTORY) {
+        assert(extra == GUI_DIRECTORY_LOAD_ICONS);
         GuiDirectory* directory = value;
         if (strcmp(directory->path, "/FAIL") == 0) return -1;
         directory->total = total;

@@ -1,5 +1,6 @@
 #include "apps/bmp.h"
 #include "apps/gui_user/sdk.h"
+#include "apps/gui_user/file_dialog.h"
 #include "input/keyboard.h"
 #include "platform/process_client.h"
 
@@ -8,9 +9,10 @@ typedef struct {
     GuiFileSegment file;
     BmpImage image;
     GuiBitmapUpdate update;
+    GuiFileDialog dialog;
     uint32_t width, height, row, cached_offset, cached_size;
     uint32_t pan_x, pan_y, zoom_percent, scale_num, scale_den;
-    int input_active, loading, visible;
+    int input_active, loading, visible, dialog_active;
 } Viewer;
 
 static void append_text(char* destination, uint32_t capacity, const char* text) {
@@ -51,6 +53,12 @@ static void update_status(Viewer* viewer) {
 
 static void present(Viewer* viewer) {
     GuiScene scene;
+    if (viewer->dialog_active) {
+        file_dialog_scene(&viewer->dialog, &scene, 524U, 360U);
+        if (gui_call(GUI_SERVICE_PRESENT, &scene, 0U) != 0)
+            gui_copy(viewer->message, "Could not present viewer.", sizeof(viewer->message));
+        return;
+    }
     gui_clear(&scene, sizeof(scene));
     gui_component(&scene, GUI_COMPONENT_INPUT, 1U, 4, 3, 292, 28, viewer->path);
     gui_component(&scene, GUI_COMPONENT_BUTTON, 2U, 301, 3, 54, 28, "Open");
@@ -206,14 +214,33 @@ void _start(void) {
     if (gui_call(GUI_SERVICE_OPEN_ARGUMENT, viewer->path, 0U) != 0)
         gui_copy(viewer->message, "Cannot read opening path.", sizeof(viewer->message));
     else if (viewer->path[0] != '\0') open_image(viewer);
-    else gui_copy(viewer->message, "Enter an absolute BMP path.", sizeof(viewer->message));
+    else gui_copy(viewer->message, "Choose Open or enter an absolute BMP path.", sizeof(viewer->message));
     present(viewer);
     for (;;) {
         if (gui_call(GUI_SERVICE_POLL, &event, 0U) > 0) {
-            if (event.type == GUI_EVENT_CLICK && event.id == 1U) viewer->input_active = 1;
-            else if ((event.type == GUI_EVENT_CLICK && event.id == 2U)
-                || (event.type == GUI_EVENT_KEY && viewer->input_active
-                    && event.key_type == KEY_EVENT_ENTER)) {
+            if (viewer->dialog_active) {
+                int result = file_dialog_event(&viewer->dialog, &event);
+                if (result != FILE_DIALOG_ACTIVE) {
+                    viewer->dialog_active = 0;
+                    if (result == FILE_DIALOG_ACCEPTED) {
+                        gui_copy(viewer->path, viewer->dialog.result, sizeof(viewer->path));
+                        open_image(viewer);
+                    }
+                }
+            } else if (event.type == GUI_EVENT_CLICK && event.id == 1U) viewer->input_active = 1;
+            else if (event.type == GUI_EVENT_CLICK && event.id == 2U) {
+                char directory[GUI_PATH_MAX];
+                uint32_t n = 0U;
+                gui_copy(directory, viewer->path[0] == '/' ? viewer->path : "/", sizeof(directory));
+                while (directory[n] != '\0') n++;
+                while (n > 1U && directory[n - 1U] != '/') n--;
+                if (n > 1U) n--;
+                directory[n] = '\0';
+                file_dialog_begin(&viewer->dialog, FILE_DIALOG_OPEN, directory, "");
+                viewer->dialog_active = 1;
+                viewer->input_active = 0;
+            } else if (event.type == GUI_EVENT_KEY && viewer->input_active
+                    && event.key_type == KEY_EVENT_ENTER) {
                 viewer->input_active = 0;
                 open_image(viewer);
             } else if (event.type == GUI_EVENT_CLICK && event.id == 3U && viewer->visible) {

@@ -2,6 +2,14 @@
 
 PrismOS is a small hobby operating system that boots via GRUB and runs on x86 hardware (or in QEMU). It provides a simple framebuffer console, a basic shell, and a handful of built-in commands.
 
+The desktop BMP viewer's **Open** button uses the same mouse- and
+keyboard-operated file picker as PrismIDE. File Manager shows embedded
+application icons as small thumbnails when available. Existing valid desktop
+apps are preserved on boot: to update an existing disk, copy the new
+`BMPVIEW.APP` and `PRISMIDE.APP` from `build/APPS` or `boot/apps` on the
+ISO to `/DESKTOP` while the disk is not in use. Thumbnails also work with
+the previously installed File Manager.
+
 ## Build & Run
 
 Install the build dependencies (example for Debian/Ubuntu):
@@ -225,9 +233,10 @@ summary.
 PrismOS starts on the desktop, which lists the files and folders in `/DESKTOP`
 in a grid, with Prev/Next controls when they do not fit on one page. Click a GUI
 `.APP` to launch it, drag windows by their title bars, and click the close
-button to terminate an application. Use the **Console** button to return to the
-shell (this closes desktop applications); run `desktop` in the shell to reopen
-the desktop. Escape does not exit the desktop. Other files and
+button to terminate an application. The top taskbar shows open applications;
+click one to bring its window to the front. Click **P** for the menu to return
+to the shell (this closes desktop applications), restart, or shut down. Run
+`desktop` in the shell to reopen the desktop. Escape does not exit the desktop. Other files and
 folders can be browsed with File Manager, rather than opened directly from the
 desktop. File Manager shows the current location and an icon-based list with
 name, type, and size columns. Click an item to select it, then use Open or

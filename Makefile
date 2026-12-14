@@ -23,7 +23,7 @@ QEMU_FLAGS=-boot order=d -cdrom $(BUILD)/os.iso \
 	-drive file=$(QEMU_DISK_IMAGE),format=$(QEMU_DISK_FORMAT),if=ide,index=0,media=disk \
 	-monitor none $(QEMU_DISPLAY_FLAGS)
 
-.PHONY: all run run-serial run-serial-log run-vhdx run-secondary run-net run-net-serial run-ac97 run-piano check-disk-unmounted mount-disk unmount-disk mount-vhdx unmount-vhdx prismcc new-builtin test-ttf test-mouse test-first-boot test-console-buffer test-gui-icon test-gui-cells test-gui-bitmap test-gui-desktop-buttons test-gui-file-manager test-bmp test-pty test-terminal-session test-terminal-emulator test-filesystem-service test-prismcc-diagnostic clean mac-build-image mac-build mac-run-build
+.PHONY: all run run-serial run-serial-log run-vhdx run-secondary run-net run-net-serial run-ac97 run-piano check-disk-unmounted mount-disk unmount-disk mount-vhdx unmount-vhdx prismcc new-builtin test-ttf test-mouse test-first-boot test-console-buffer test-gui-icon test-gui-cells test-gui-bitmap test-gui-desktop-buttons test-gui-file-manager test-gui-file-dialog test-gui-ide-save-as test-bmp test-pty test-terminal-session test-terminal-emulator test-filesystem-service test-prismcc-diagnostic clean mac-build-image mac-build mac-run-build
 .DELETE_ON_ERROR:
 
 ifeq ($(HOST_OS),Darwin)
@@ -301,13 +301,15 @@ $(BUILD)/gui_bmp_viewer.o: src/apps/bmp.h src/platform/process_client.h src/plat
 $(BUILD)/gui_bmp.o: src/apps/bmp.c src/apps/bmp.h | $(BUILD)
 	gcc $(CPPFLAGS) $(CFLAGS) -fno-asynchronous-unwind-tables -c $< -o $@
 
-$(BUILD)/gui_bmp_viewer.elf: $(BUILD)/gui_bmp_viewer.o $(BUILD)/gui_sdk.o $(BUILD)/gui_bmp.o boot/gui_app.ld
-	gcc -m32 -nostdlib -no-pie -Wl,--build-id=none -T boot/gui_app.ld $(BUILD)/gui_bmp_viewer.o $(BUILD)/gui_sdk.o $(BUILD)/gui_bmp.o -o $@
+$(BUILD)/gui_bmp_viewer.o $(BUILD)/gui_ide.o $(BUILD)/gui_file_dialog.o: src/apps/gui_user/file_dialog.h
+
+$(BUILD)/gui_bmp_viewer.elf: $(BUILD)/gui_bmp_viewer.o $(BUILD)/gui_sdk.o $(BUILD)/gui_bmp.o $(BUILD)/gui_file_dialog.o boot/gui_app.ld
+	gcc -m32 -nostdlib -no-pie -Wl,--build-id=none -T boot/gui_app.ld $(BUILD)/gui_bmp_viewer.o $(BUILD)/gui_sdk.o $(BUILD)/gui_bmp.o $(BUILD)/gui_file_dialog.o -o $@
 
 $(BUILD)/gui_ide.o: src/input/keyboard.h src/platform/process_client.h
 
-$(BUILD)/gui_ide.elf: $(BUILD)/gui_ide.o $(BUILD)/gui_sdk.o $(BUILD)/ide_model.o boot/gui_app.ld
-	gcc -m32 -nostdlib -no-pie -Wl,--build-id=none -T boot/gui_app.ld $(BUILD)/gui_ide.o $(BUILD)/gui_sdk.o $(BUILD)/ide_model.o -o $@
+$(BUILD)/gui_ide.elf: $(BUILD)/gui_ide.o $(BUILD)/gui_sdk.o $(BUILD)/ide_model.o $(BUILD)/gui_file_dialog.o boot/gui_app.ld
+	gcc -m32 -nostdlib -no-pie -Wl,--build-id=none -T boot/gui_app.ld $(BUILD)/gui_ide.o $(BUILD)/gui_sdk.o $(BUILD)/ide_model.o $(BUILD)/gui_file_dialog.o -o $@
 
 $(BUILD)/gui_%.bin: $(BUILD)/gui_%.elf
 	objcopy -O binary $< $@
@@ -412,6 +414,18 @@ $(BUILD)/gui_file_manager_test: tests/gui_file_manager_test.c src/apps/gui_user/
 
 test-gui-file-manager: $(BUILD)/gui_file_manager_test
 	$(BUILD)/gui_file_manager_test
+
+$(BUILD)/gui_file_dialog_test: tests/gui_file_dialog_test.c src/apps/gui_user/file_dialog.c src/apps/gui_user/file_dialog.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/gui_file_dialog_test.c -o $@
+
+test-gui-file-dialog: $(BUILD)/gui_file_dialog_test
+	$(BUILD)/gui_file_dialog_test
+
+$(BUILD)/gui_ide_save_as_test: tests/gui_ide_save_as_test.c src/apps/gui_user/ide.c src/apps/ide_model.c src/apps/gui_user/file_dialog.h | $(BUILD)
+	$(HOST_CC) $(if $(filter Darwin,$(HOST_OS)),-arch x86_64) -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Isrc tests/gui_ide_save_as_test.c src/apps/ide_model.c -Xlinker $(if $(filter Darwin,$(HOST_OS)),-dead_strip,--gc-sections) -o $@
+
+test-gui-ide-save-as: $(BUILD)/gui_ide_save_as_test
+	$(BUILD)/gui_ide_save_as_test
 
 $(BUILD)/bmp_test: tests/bmp_test.c src/apps/bmp.c src/apps/bmp.h | $(BUILD)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/bmp_test.c src/apps/bmp.c -o $@

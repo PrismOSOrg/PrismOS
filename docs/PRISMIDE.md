@@ -13,12 +13,18 @@ overwriting an existing desktop file. To update or restore it, copy
    or **PrismOS GUI Application**, then enter a short folder name.
    PrismIDE creates `/DATA/<folder>` with a starter `MAIN.C` and
    `PROJECT.PRJ`. GUI projects also get a `LAYOUT.H` with editable window
-   controls. **Open** takes the name of
-   an existing project folder in `/DATA`. **Open last project** remembers the
+   controls. **Open** browses for an existing project folder directly under
+   `/DATA`: open the folder, then choose **Select**. **Open last project** remembers the
    most recently opened project across restarts in `/DATA/IDERECNT.DAT`.
 2. In **Files**, select an entry and press Enter, or click it again to open
    it. Use **Menu** to create, rename and delete project entries or refresh
-   the explorer. Rename stays in the same directory and requires affected
+   the explorer. **Menu > Open source file** browses for an existing `.C`
+   or `.H` file under `/DATA/<project>`. **Save As** (Ctrl+Shift+S) saves
+   the active tab to another source path there, asking before replacing an
+   existing file. It does not change the project's startup file or manifest.
+   The shared file picker supports mouse selection, folder navigation, paging,
+   filename editing with the arrow keys, Tab to focus the filename, Enter,
+   and Esc. Rename stays in the same directory and requires affected
    tabs to be closed. Only empty directories can be deleted. The manifest
    and startup source are protected from rename and deletion.
 3. Select **Build** to compile the startup source using the in-OS PrismCC
@@ -96,6 +102,7 @@ the IDE and launch it at the PrismOS console.
 | Enter / Left / PgUp / PgDn in Files | Open entry / parent folder / previous or next page |
 | Ctrl+Tab / Ctrl+W / Ctrl+Q | Next tab / close tab / exit IDE |
 | Ctrl+S / Ctrl+B | Save active tab / build project |
+| Ctrl+Shift+S | Save active tab as another source file |
 | Ctrl+Enter / Ctrl+Esc | Run text or GUI project / stop execution |
 | Ctrl+L / Ctrl+D | Focus or toggle Output / Problems; arrow keys scroll |
 | Ctrl+F / Ctrl+J / Ctrl+R / Ctrl+G | Find / find next / replace next match / go to line |

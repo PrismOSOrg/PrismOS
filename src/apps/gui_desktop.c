@@ -20,6 +20,7 @@
 #include "input/mouse.h"
 #include "interrupts/interrupts.h"
 #include "net/network.h"
+#include "platform/io.h"
 #include "platform/process.h"
 #include "util/string.h"
 
@@ -49,6 +50,10 @@
 #define CELL_WIDTH 8U
 #define CELL_HEIGHT 16U
 #define IDE_APP_PATH "/DESKTOP/PRISMIDE.APP"
+#define TASKBAR_HEIGHT 28U
+#define TASKBAR_LAUNCHER_WIDTH 44U
+#define TASKBAR_MENU_WIDTH 168U
+#define TASKBAR_MENU_ITEM_HEIGHT 24U
 
 extern const uint8_t _binary_assets_fonts_Roboto_Regular_ttf_start[];
 extern const uint8_t _binary_assets_fonts_Roboto_Regular_ttf_end[];
@@ -74,6 +79,8 @@ typedef struct {
     GuiCellGrid cells;
     GuiBitmap bitmap;
     GuiEvent events[GUI_EVENT_QUEUE];
+    DesktopItem taskbar_icon;
+    DesktopItem file_icons[GUI_FILES_PER_PAGE];
     uint32_t head, tail;
     int closing, resizable, is_ide, close_events;
     GuiVmWindow* vm;
@@ -83,6 +90,7 @@ typedef struct {
     uint32_t width, height, cursor_x, cursor_y;
     GuiWindow windows[GUI_WINDOW_MAX];
     uint32_t order[GUI_WINDOW_MAX], window_count, focus;
+    uint32_t taskbar_order[GUI_WINDOW_MAX];
     TtfFont font;
     char status[GUI_TEXT_MAX];
     uint8_t buttons;
@@ -93,12 +101,13 @@ typedef struct {
     uint32_t background, theme, display_available;
     uint32_t pending_width, pending_height, pending_pid;
     uint32_t item_count, item_total, item_offset, page_size, columns;
-    int console_requested;
+    int console_requested, menu_open;
     DesktopItem items[DESKTOP_ITEMS_MAX];
 } Desktop;
 
 enum { CAPTURE_NONE, CAPTURE_ICON, CAPTURE_CLOSE, CAPTURE_COMPONENT, CAPTURE_DRAG, CAPTURE_RESIZE,
-    CAPTURE_PREV, CAPTURE_NEXT, CAPTURE_CONSOLE };
+    CAPTURE_PREV, CAPTURE_NEXT, CAPTURE_TASKBAR_APP, CAPTURE_LAUNCHER,
+    CAPTURE_MENU_CONSOLE, CAPTURE_MENU_RESTART, CAPTURE_MENU_SHUTDOWN };
 static Desktop desktop;
 static GuiVmWindow gui_vms[GUI_WINDOW_MAX];
 static uint32_t next_gui_pid = PROCESS_PID_LIMIT;
@@ -119,6 +128,7 @@ static BcvmPreviewInput ide_preview_input;
 static int ide_preview_resume, ide_input_ready;
 static int reload_desktop(void);
 static int capture_hit(void);
+static void read_item_icon(DesktopItem* item, const char* path);
 
 static void copy_text(char* destination, const char* source, uint32_t capacity) {
     uint32_t i = 0U;
@@ -133,7 +143,10 @@ static void copy_text(char* destination, const char* source, uint32_t capacity) 
 static int is_app_name(const char* name) {
     uint32_t length = 0U;
     while (name[length] != '\0') length++;
-    return length >= 4U && strcmp(name + length - 4U, ".APP") == 0;
+    return length >= 4U && name[length - 4U] == '.'
+        && (name[length - 3U] == 'A' || name[length - 3U] == 'a')
+        && (name[length - 2U] == 'P' || name[length - 2U] == 'p')
+        && (name[length - 1U] == 'P' || name[length - 1U] == 'p');
 }
 
 static int is_bmp_name(const char* name) {
@@ -238,11 +251,14 @@ static void attach_window(uint32_t slot, uint32_t pid, const char* name, uint32_
     if (is_ide) copy_text(window->name, "PrismIDE", sizeof(window->name));
     window->x = desktop.width > WINDOW_WIDTH ? (desktop.width - WINDOW_WIDTH) / 2U : 0U;
     window->y = desktop.height > WINDOW_HEIGHT ? (desktop.height - WINDOW_HEIGHT) / 2U : 0U;
+    if (window->y < TASKBAR_HEIGHT) window->y = TASKBAR_HEIGHT;
     if (desktop.window_count > 0U && desktop.width > WINDOW_WIDTH + desktop.window_count * 18U)
         window->x = (window->x + desktop.window_count * 18U) % (desktop.width - WINDOW_WIDTH + 1U);
     if (desktop.window_count > 0U && desktop.height > WINDOW_HEIGHT + desktop.window_count * 18U)
         window->y = (window->y + desktop.window_count * 18U) % (desktop.height - WINDOW_HEIGHT + 1U);
-    desktop.order[desktop.window_count++] = pid;
+    desktop.order[desktop.window_count] = pid;
+    desktop.taskbar_order[desktop.window_count] = pid;
+    desktop.window_count++;
     focus_window(pid);
     notify_tasks();
 }
@@ -269,6 +285,8 @@ static uint32_t open_gui_vm(const uint8_t* image, uint32_t size, const char* nam
         if (next_gui_pid == 0U) next_gui_pid = PROCESS_PID_LIMIT;
     } while (find_window(pid) != 0);
     attach_window(slot, pid, name, length, 0, 0, vm);
+    if (package != 0 && package[0] != '\0')
+        read_item_icon(&desktop.windows[slot].taskbar_icon, package);
     return pid;
 }
 
@@ -299,6 +317,7 @@ static int open_app_path(const char* path, const char* argument) {
         return -1;
     }
     attach_window(slot, pid, name, length, is_ide, argument, 0);
+    read_item_icon(&desktop.windows[slot].taskbar_icon, path);
     return 0;
 }
 
@@ -352,6 +371,13 @@ static int close_window(uint32_t pid) {
         }
 
     }
+    for (uint32_t i = 0U; i < desktop.window_count + 1U; i++) {
+        if (desktop.taskbar_order[i] == pid) {
+            for (uint32_t j = i + 1U; j < desktop.window_count + 1U; j++)
+                desktop.taskbar_order[j - 1U] = desktop.taskbar_order[j];
+            break;
+        }
+    }
     memset(window, 0, sizeof(*window));
     if (desktop.focus == pid) desktop.focus = desktop.window_count ? desktop.order[desktop.window_count - 1U] : 0U;
     if (desktop.capture_pid == pid) {
@@ -400,14 +426,12 @@ static uint32_t read_u32le(const uint8_t* bytes) {
         | ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
 }
 
-static void read_item_icon(DesktopItem* item) {
-    char path[23] = "/DESKTOP/";
+static void read_item_icon(DesktopItem* item, const char* path) {
     uint8_t header[PRISM_APP_HEADER_SIZE];
     uint8_t icon_header[BMP_READ_HEADER_SIZE], row[1024U];
     BmpImage image;
     uint32_t count, total, offset;
     if (item->directory) return;
-    copy_text(path + 9U, item->name, sizeof(path) - 9U);
     if (vfs_read_file_segment(path, 0U, (char*)header, sizeof(header), &count, &total) != 0
         || count != sizeof(header) || gui_icon_offset(header, total, &offset) != 0) return;
     if (vfs_read_file_segment(path, offset, (char*)icon_header, sizeof(icon_header), &count, &total) != 0) return;
@@ -433,6 +457,27 @@ static void read_item_icon(DesktopItem* item) {
         }
     }
     item->has_icon = 1U;
+}
+
+static void load_file_icons(GuiWindow* window, const GuiDirectory* directory, uint32_t flags) {
+    uint32_t length = (uint32_t)strlen(directory->path);
+    /* Older installed File Manager packages do not request icons explicitly. */
+    if ((flags & GUI_DIRECTORY_LOAD_ICONS) == 0U && strcmp(window->id, "filemngr") != 0) return;
+    memset(window->file_icons, 0, sizeof(window->file_icons));
+    for (uint32_t i = 0U; i < directory->count; i++) {
+        const GuiFileEntry* entry = &directory->entries[i];
+        DesktopItem* icon = &window->file_icons[i];
+        uint32_t name_length = (uint32_t)strlen(entry->name);
+        uint32_t prefix = length;
+        char path[GUI_PATH_MAX];
+        if (entry->directory || !is_app_name(entry->name)
+            || length + name_length + (length > 1U ? 1U : 0U) >= sizeof(path)) continue;
+        copy_text(icon->name, entry->name, sizeof(icon->name));
+        copy_text(path, directory->path, sizeof(path));
+        if (prefix > 1U) path[prefix++] = '/';
+        copy_text(path + prefix, entry->name, sizeof(path) - prefix);
+        read_item_icon(icon, path);
+    }
 }
 
 static int reload_desktop(void) {
@@ -461,7 +506,11 @@ static int reload_desktop(void) {
             return -1;
         }
     }
-    for (uint32_t i = 0U; i < desktop.item_count; i++) read_item_icon(&desktop.items[i]);
+    for (uint32_t i = 0U; i < desktop.item_count; i++) {
+        char path[23] = "/DESKTOP/";
+        copy_text(path + 9U, desktop.items[i].name, sizeof(path) - 9U);
+        read_item_icon(&desktop.items[i], path);
+    }
     desktop.dirty = 1;
     return 0;
 }
@@ -875,6 +924,7 @@ static int32_t desktop_service(uint32_t pid, uint32_t operation, uint32_t addres
         directory_buffer.count = 0U;
         directory_buffer.total = 0U;
         if (vfs_list(directory_buffer.path, directory_visitor, &directory_buffer) != 0) return -1;
+        load_file_icons(window, &directory_buffer, extra);
         return process_copy_to(pid, address, &directory_buffer, sizeof(directory_buffer));
     }
     if (operation == GUI_SERVICE_READ_FILE) {
@@ -987,7 +1037,7 @@ static void draw_terminal_glyph(uint32_t codepoint, uint32_t x, uint32_t y, uint
 static void draw_icon(uint32_t index) {
     DesktopItem* item = &desktop.items[index];
     uint32_t x = (index % desktop.columns) * DESKTOP_CELL_WIDTH;
-    uint32_t y = 20U + (index / desktop.columns) * DESKTOP_CELL_HEIGHT;
+    uint32_t y = TASKBAR_HEIGHT + 4U + (index / desktop.columns) * DESKTOP_CELL_HEIGHT;
     if (item->has_icon) {
         for (uint32_t row = 0U; row < 16U; row++) {
             for (uint32_t col = 0U; col < 16U; col++)
@@ -1131,11 +1181,26 @@ static void draw_window(const GuiWindow* window) {
                 console_fill_rgb_rect(cx + 7U, cy + 8U, 16U, 10U, 0xF5C45EU);
             } else {
                 uint32_t color = kind == 'A' ? 0x76B7E8U : kind == 'I' ? 0x84C99BU : 0xCBD5DFU;
+                const DesktopItem* icon = 0;
                 if (kind == 'A') type = "Application";
                 else if (kind == 'I') type = "Image";
-                console_fill_rgb_rect(cx + 9U, cy + 3U, 12U, 15U, color);
-                console_fill_rgb_rect(cx + 11U, cy + 7U, 8U, 2U, 0x40556BU);
-                console_fill_rgb_rect(cx + 11U, cy + 11U, 8U, 2U, 0x40556BU);
+                if (kind == 'A') {
+                    for (uint32_t i = 0U; i < GUI_FILES_PER_PAGE; i++)
+                        if (window->file_icons[i].has_icon && strcmp(window->file_icons[i].name, name) == 0) {
+                            icon = &window->file_icons[i];
+                            break;
+                        }
+                }
+                if (icon != 0) {
+                    for (uint32_t row = 0U; row < 16U; row++)
+                        for (uint32_t col = 0U; col < 16U; col++)
+                            console_fill_rgb_rect(cx + 7U + col, cy + 2U + row, 1U, 1U,
+                                icon->icon[row * 16U + col]);
+                } else {
+                    console_fill_rgb_rect(cx + 9U, cy + 3U, 12U, 15U, color);
+                    console_fill_rgb_rect(cx + 11U, cy + 7U, 8U, 2U, 0x40556BU);
+                    console_fill_rgb_rect(cx + 11U, cy + 11U, 8U, 2U, 0x40556BU);
+                }
             }
             if (width > 30U) {
                 console_set_rgb_clip(cx + 30U, cy, width - 30U < 200U ? width - 30U : 200U, height);
@@ -1182,6 +1247,31 @@ static void invert_cursor(uint32_t x, uint32_t y) {
     }
 }
 
+static int taskbar_tab_rect(uint32_t index, uint32_t* x, uint32_t* width) {
+    uint32_t available;
+    if (index >= desktop.window_count || desktop.width <= TASKBAR_LAUNCHER_WIDTH) return 0;
+    available = desktop.width - TASKBAR_LAUNCHER_WIDTH;
+    *width = available / desktop.window_count;
+    if (*width == 0U) return 0;
+    *x = TASKBAR_LAUNCHER_WIDTH + index * *width;
+    return 1;
+}
+
+static void draw_taskbar_app_icon(const GuiWindow* window, uint32_t x, uint32_t y) {
+    if (window->taskbar_icon.has_icon) {
+        for (uint32_t row = 0U; row < 16U; row++) {
+            for (uint32_t col = 0U; col < 16U; col++) {
+                console_fill_rgb_rect(x + col, y + row, 1U, 1U,
+                    window->taskbar_icon.icon[row * 16U + col]);
+            }
+        }
+    } else {
+        console_fill_rgb_rect(x, y, 16U, 16U, 0x557A9EU);
+        char icon_text[2] = {window->name[0], '\0'};
+        draw_text(icon_text, x + 3U, y, 11U, DESKTOP_TEXT);
+    }
+}
+
 static void draw_desktop(void) {
     console_reset_rgb_clip();
     console_fill_rgb_rect(0U, 0U, desktop.width, desktop.height, desktop.background);
@@ -1190,8 +1280,8 @@ static void draw_desktop(void) {
         GuiWindow* window = find_window(desktop.order[i]);
         if (window != 0) draw_window(window);
     }
-    if (desktop.height > 22U) {
-        uint32_t reserved = desktop.width > 264U && desktop.item_total > desktop.page_size ? 264U : 88U;
+    if (desktop.height > STATUS_ROW_HEIGHT) {
+        uint32_t reserved = desktop.width > 264U && desktop.item_total > desktop.page_size ? 264U : 0U;
         console_set_rgb_clip(0U, desktop.height - 22U,
             desktop.width > reserved ? desktop.width - reserved : 0U, 22U);
         draw_text(desktop.status, 12U, desktop.height - 20U, 14U, DESKTOP_TEXT);
@@ -1200,10 +1290,42 @@ static void draw_desktop(void) {
             draw_text("[ Prev ]", desktop.width - 260U, desktop.height - 20U, 14U, DESKTOP_TEXT);
             draw_text("[ Next ]", desktop.width - 172U, desktop.height - 20U, 14U, DESKTOP_TEXT);
         }
-        if (desktop.width >= 84U) {
-            console_fill_rgb_round_rect(desktop.width - 84U, desktop.height - 22U, STATUS_BUTTON_WIDTH, 20U, 4U,
-                desktop.capture_kind == CAPTURE_CONSOLE && capture_hit() ? COMPONENT_PRESSED : COMPONENT_BUTTON);
-            draw_text("Console", desktop.width - 78U, desktop.height - 20U, 14U, DESKTOP_TEXT);
+    }
+    console_fill_rgb_rect(0U, 0U, desktop.width, TASKBAR_HEIGHT, 0x303030U);
+    console_fill_rgb_round_rect(4U, 3U, 34U, 22U, 4U,
+        desktop.capture_kind == CAPTURE_LAUNCHER && capture_hit() ? COMPONENT_PRESSED : COMPONENT_BUTTON);
+    draw_text("P", 16U, 4U, 16U, DESKTOP_TEXT);
+    if (desktop.window_count != 0U) {
+        uint32_t available = desktop.width > TASKBAR_LAUNCHER_WIDTH
+            ? desktop.width - TASKBAR_LAUNCHER_WIDTH : 0U;
+        uint32_t tab_width = available / desktop.window_count;
+        for (uint32_t i = 0U; i < desktop.window_count; i++) {
+            GuiWindow* window = find_window(desktop.taskbar_order[i]);
+            uint32_t x = TASKBAR_LAUNCHER_WIDTH + i * tab_width;
+            if (window == 0 || tab_width == 0U) continue;
+            console_fill_rgb_rect(x + 2U, 3U, tab_width > 4U ? tab_width - 4U : 1U, 22U,
+                desktop.capture_kind == CAPTURE_TASKBAR_APP
+                    && desktop.capture_pid == window->pid && capture_hit()
+                    ? COMPONENT_PRESSED : desktop.focus == window->pid ? 0x484848U : 0x383838U);
+            if (tab_width > 4U) console_set_rgb_clip(x + 2U, 3U, tab_width - 4U, 22U);
+            draw_taskbar_app_icon(window, x + 6U, 6U);
+            if (tab_width > 30U) {
+                draw_text(window->name, x + 25U, 5U, 13U, DESKTOP_TEXT);
+            }
+            console_reset_rgb_clip();
+        }
+    }
+    if (desktop.menu_open) {
+        const char* labels[3] = {"Back to console", "Restart", "Shut down"};
+        console_fill_rgb_rect(0U, TASKBAR_HEIGHT, TASKBAR_MENU_WIDTH,
+            TASKBAR_MENU_ITEM_HEIGHT * 3U, 0x383838U);
+        for (uint32_t i = 0U; i < 3U; i++) {
+            int pressed = desktop.capture_kind == CAPTURE_MENU_CONSOLE + (int)i && capture_hit();
+            if (pressed)
+                console_fill_rgb_rect(0U, TASKBAR_HEIGHT + i * TASKBAR_MENU_ITEM_HEIGHT,
+                    TASKBAR_MENU_WIDTH, TASKBAR_MENU_ITEM_HEIGHT, COMPONENT_PRESSED);
+            draw_text(labels[i], 10U, TASKBAR_HEIGHT + i * TASKBAR_MENU_ITEM_HEIGHT + 3U,
+                14U, DESKTOP_TEXT);
         }
     }
     if (desktop.width != 0U && desktop.height != 0U) invert_cursor(desktop.cursor_x, desktop.cursor_y);
@@ -1245,12 +1367,33 @@ static uint32_t component_at(const GuiWindow* window, uint32_t x, uint32_t y) {
     return 0U;
 }
 
+static void back_to_console(void) {
+    uint32_t i = 0U;
+    while (i < GUI_WINDOW_MAX && (desktop.windows[i].pid == 0U || !desktop.windows[i].close_events)) i++;
+    if (i == GUI_WINDOW_MAX) desktop.console_requested = 1;
+    else set_status("Close PrismIDE before switching to the console.");
+}
+
 static int capture_hit(void) {
     GuiWindow* window;
-    if (desktop.capture_kind == CAPTURE_CONSOLE)
-        return desktop.width >= 84U && desktop.height > STATUS_ROW_HEIGHT
-            && in_rect(desktop.cursor_x, desktop.cursor_y, desktop.width - 84U,
-                desktop.height - STATUS_ROW_HEIGHT, STATUS_BUTTON_WIDTH, STATUS_ROW_HEIGHT);
+    if (desktop.capture_kind == CAPTURE_LAUNCHER)
+        return in_rect(desktop.cursor_x, desktop.cursor_y, 4U, 3U, 34U, 22U);
+    if (desktop.capture_kind >= CAPTURE_MENU_CONSOLE
+        && desktop.capture_kind <= CAPTURE_MENU_SHUTDOWN) {
+        uint32_t item = (uint32_t)(desktop.capture_kind - CAPTURE_MENU_CONSOLE);
+        return desktop.menu_open && in_rect(desktop.cursor_x, desktop.cursor_y, 0U,
+            TASKBAR_HEIGHT + item * TASKBAR_MENU_ITEM_HEIGHT,
+            TASKBAR_MENU_WIDTH, TASKBAR_MENU_ITEM_HEIGHT);
+    }
+    if (desktop.capture_kind == CAPTURE_TASKBAR_APP) {
+        for (uint32_t i = 0U; i < desktop.window_count; i++) {
+            uint32_t x, width;
+            if (desktop.taskbar_order[i] == desktop.capture_pid && taskbar_tab_rect(i, &x, &width))
+                return in_rect(desktop.cursor_x, desktop.cursor_y, x + 2U, 3U,
+                    width > 4U ? width - 4U : 1U, 22U);
+        }
+        return 0;
+    }
     if (desktop.capture_kind != CAPTURE_COMPONENT && desktop.capture_kind != CAPTURE_CLOSE) return 0;
     window = find_window(desktop.capture_pid);
     if (window == 0 || window_at(desktop.cursor_x, desktop.cursor_y) != window) return 0;
@@ -1263,10 +1406,35 @@ static int capture_hit(void) {
 static void mouse_press(void) {
     GuiWindow* window;
     desktop.capture_kind = CAPTURE_NONE;
-    if (desktop.width >= 84U && desktop.height > STATUS_ROW_HEIGHT
-        && in_rect(desktop.cursor_x, desktop.cursor_y, desktop.width - 84U,
-            desktop.height - STATUS_ROW_HEIGHT, STATUS_BUTTON_WIDTH, STATUS_ROW_HEIGHT)) {
-        desktop.capture_kind = CAPTURE_CONSOLE;
+    if (desktop.menu_open && in_rect(desktop.cursor_x, desktop.cursor_y, 4U, 3U, 34U, 22U)) {
+        desktop.menu_open = 0;
+        desktop.dirty = 1;
+        return;
+    }
+    if (desktop.menu_open && in_rect(desktop.cursor_x, desktop.cursor_y, 0U,
+            TASKBAR_HEIGHT, TASKBAR_MENU_WIDTH, TASKBAR_MENU_ITEM_HEIGHT * 3U)) {
+        uint32_t item = (desktop.cursor_y - TASKBAR_HEIGHT) / TASKBAR_MENU_ITEM_HEIGHT;
+        desktop.capture_kind = CAPTURE_MENU_CONSOLE + (int)item;
+        return;
+    }
+    if (desktop.menu_open) {
+        desktop.menu_open = 0;
+        desktop.dirty = 1;
+    }
+    if (desktop.cursor_y < TASKBAR_HEIGHT) {
+        if (in_rect(desktop.cursor_x, desktop.cursor_y, 4U, 3U, 34U, 22U)) {
+            desktop.capture_kind = CAPTURE_LAUNCHER;
+            return;
+        }
+        for (uint32_t i = 0U; i < desktop.window_count; i++) {
+            uint32_t x, width;
+            if (taskbar_tab_rect(i, &x, &width) && in_rect(desktop.cursor_x,
+                    desktop.cursor_y, x + 2U, 3U, width > 4U ? width - 4U : 1U, 22U)) {
+                desktop.capture_pid = desktop.taskbar_order[i];
+                desktop.capture_kind = CAPTURE_TASKBAR_APP;
+                return;
+            }
+        }
         return;
     }
     if (desktop.width > 264U && desktop.height > STATUS_ROW_HEIGHT
@@ -1313,7 +1481,8 @@ static void mouse_press(void) {
     for (uint32_t i = 0U; i < desktop.item_count; i++) {
         if (in_rect(desktop.cursor_x, desktop.cursor_y,
                 (i % desktop.columns) * DESKTOP_CELL_WIDTH,
-                20U + (i / desktop.columns) * DESKTOP_CELL_HEIGHT, DESKTOP_CELL_WIDTH, 75U)) {
+                TASKBAR_HEIGHT + 4U + (i / desktop.columns) * DESKTOP_CELL_HEIGHT,
+                DESKTOP_CELL_WIDTH, 75U)) {
             desktop.capture_kind = CAPTURE_ICON;
             desktop.capture_app = i;
             break;
@@ -1321,13 +1490,42 @@ static void mouse_press(void) {
     }
 }
 
+static int release_taskbar(void) {
+    if (desktop.capture_kind == CAPTURE_LAUNCHER) {
+        if (capture_hit()) {
+            desktop.menu_open = !desktop.menu_open;
+            desktop.dirty = 1;
+        }
+    } else if (desktop.capture_kind == CAPTURE_TASKBAR_APP) {
+        if (capture_hit() && find_window(desktop.capture_pid) != 0)
+            focus_window(desktop.capture_pid);
+    } else if (desktop.capture_kind == CAPTURE_MENU_CONSOLE) {
+        if (capture_hit()) {
+            back_to_console();
+            desktop.menu_open = 0;
+            desktop.dirty = 1;
+        }
+    } else if (desktop.capture_kind == CAPTURE_MENU_RESTART) {
+        if (capture_hit()) reboot_system();
+    } else if (desktop.capture_kind == CAPTURE_MENU_SHUTDOWN) {
+        if (capture_hit()) shutdown_system();
+    } else {
+        return 0;
+    }
+    desktop.capture_kind = CAPTURE_NONE;
+    desktop.dragging = 0;
+    return 1;
+}
+
 static void mouse_release(void) {
     GuiWindow* window = find_window(desktop.capture_pid);
+    if (release_taskbar()) return;
     if (desktop.capture_kind == CAPTURE_ICON && window_at(desktop.cursor_x, desktop.cursor_y) == 0
         && desktop.capture_app < desktop.item_count
         && in_rect(desktop.cursor_x, desktop.cursor_y,
             (desktop.capture_app % desktop.columns) * DESKTOP_CELL_WIDTH,
-            20U + (desktop.capture_app / desktop.columns) * DESKTOP_CELL_HEIGHT, DESKTOP_CELL_WIDTH, 75U)) {
+            TASKBAR_HEIGHT + 4U + (desktop.capture_app / desktop.columns) * DESKTOP_CELL_HEIGHT,
+            DESKTOP_CELL_WIDTH, 75U)) {
         DesktopItem* item = &desktop.items[desktop.capture_app];
         char path[23] = "/DESKTOP/";
         copy_text(path + 9U, item->name, sizeof(path) - 9U);
@@ -1336,13 +1534,6 @@ static void mouse_release(void) {
             if (open_bitmap(path) != 0) set_status("Could not open bitmap viewer.");
         } else if (!is_app_name(item->name)) set_status("Open files using File Manager.");
         else if (open_app_path(path, 0) != 0) set_status("Could not open GUI application.");
-    } else if (desktop.capture_kind == CAPTURE_CONSOLE && desktop.width >= 84U && desktop.height > STATUS_ROW_HEIGHT
-        && in_rect(desktop.cursor_x, desktop.cursor_y, desktop.width - 84U,
-            desktop.height - STATUS_ROW_HEIGHT, STATUS_BUTTON_WIDTH, STATUS_ROW_HEIGHT)) {
-        uint32_t i = 0U;
-        while (i < GUI_WINDOW_MAX && (desktop.windows[i].pid == 0U || !desktop.windows[i].close_events)) i++;
-        if (i == GUI_WINDOW_MAX) desktop.console_requested = 1;
-        else set_status("Close PrismIDE before switching to the console.");
     } else if (desktop.capture_kind == CAPTURE_PREV && desktop.item_offset > 0U
         && in_rect(desktop.cursor_x, desktop.cursor_y, desktop.width - 260U, desktop.height - 22U, 80U, 22U)) {
         desktop.item_offset = desktop.item_offset > desktop.page_size ? desktop.item_offset - desktop.page_size : 0U;
@@ -1387,7 +1578,9 @@ static void mouse_event(const MouseEvent* event, int result) {
                 uint32_t max_x = desktop.width > window->width ? desktop.width - window->width : 0U;
                 uint32_t max_y = usable_height > window->height ? usable_height - window->height : 0U;
                 uint32_t new_x = x < 0 ? 0U : (uint32_t)x > max_x ? max_x : (uint32_t)x;
-                uint32_t new_y = y < 0 ? 0U : (uint32_t)y > max_y ? max_y : (uint32_t)y;
+                uint32_t min_y = max_y >= TASKBAR_HEIGHT ? TASKBAR_HEIGHT : 0U;
+                uint32_t new_y = y < (int32_t)min_y ? min_y
+                    : (uint32_t)y > max_y ? max_y : (uint32_t)y;
                 if (window->x != new_x || window->y != new_y) {
                     window->x = new_x;
                     window->y = new_y;
@@ -1442,6 +1635,7 @@ static void apply_display_request(void) {
             max_y = usable_height > window->height ? usable_height - window->height : 0U;
             if (window->x > max_x) window->x = max_x;
             if (window->y > max_y) window->y = max_y;
+            if (window->y < TASKBAR_HEIGHT && max_y >= TASKBAR_HEIGHT) window->y = TASKBAR_HEIGHT;
             if (window->resizable) (void)send_event(window, (GuiEvent){GUI_EVENT_RESIZE, 0U, 0, 0, 0U});
         }
         desktop.capture_kind = CAPTURE_NONE;

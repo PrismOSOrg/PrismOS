@@ -23,7 +23,7 @@ typedef struct {
 static int refresh(FileManager* state) {
     state->selected_valid = 0;
     state->confirm_delete = 0;
-    if (gui_call(GUI_SERVICE_DIRECTORY, &state->directory, 0U) != 0) {
+    if (gui_call(GUI_SERVICE_DIRECTORY, &state->directory, GUI_DIRECTORY_LOAD_ICONS) != 0) {
         state->load_failed = 1;
         state->directory.count = 0U;
         state->directory.total = 0U;
@@ -33,7 +33,7 @@ static int refresh(FileManager* state) {
     if (state->directory.offset != 0U && state->directory.offset >= state->directory.total) {
         state->directory.offset = state->directory.total == 0U ? 0U
             : ((state->directory.total - 1U) / GUI_FILES_PER_PAGE) * GUI_FILES_PER_PAGE;
-        if (gui_call(GUI_SERVICE_DIRECTORY, &state->directory, 0U) != 0) {
+        if (gui_call(GUI_SERVICE_DIRECTORY, &state->directory, GUI_DIRECTORY_LOAD_ICONS) != 0) {
             state->load_failed = 1;
             state->directory.count = 0U;
             state->directory.total = 0U;
@@ -196,7 +196,7 @@ static int navigate_to(FileManager* state, const char* path) {
     GuiDirectory next;
     gui_clear(&next, sizeof(next));
     gui_copy(next.path, path, sizeof(next.path));
-    if (gui_call(GUI_SERVICE_DIRECTORY, &next, 0U) != 0) {
+    if (gui_call(GUI_SERVICE_DIRECTORY, &next, GUI_DIRECTORY_LOAD_ICONS) != 0) {
         gui_copy(state->message, "Cannot open this folder.", sizeof(state->message));
         return -1;
     }

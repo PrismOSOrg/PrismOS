@@ -1,4 +1,5 @@
 #include "apps/gui_user/sdk.h"
+#include "apps/gui_user/file_dialog.h"
 #include "apps/application_api.h"
 #include "apps/bytecode_preview.h"
 #include "apps/ide_model.h"
@@ -33,9 +34,11 @@ enum {
     NONE, MENU, NEW_PROJECT, OPEN_PROJECT, NEW_SOURCE, NEW_FOLDER, DELETE_ENTRY, SAVE,
     BUILD, TARGET, STARTUP, FIND, GOTO, REPLACE, CLOSE_TAB, QUIT, SHOW_EXPLORER,
     SHOW_OUTPUT, SHOW_PROBLEMS, REFRESH, OPEN_ENTRY, UP_DIRECTORY, PREVIOUS_PAGE, NEXT_PAGE,
-    NEXT_TAB, COMPLETE, HELP, FIND_REPLACE, OPEN_RECENT, RENAME_ENTRY, RUN, STOP, SHOW_RUN
+    NEXT_TAB, COMPLETE, HELP, FIND_REPLACE, OPEN_RECENT, RENAME_ENTRY, RUN, STOP, SHOW_RUN,
+    OPEN_SOURCE, SAVE_AS
 };
-enum { PROMPT_NONE, PROMPT_TEXT, PROMPT_DIRTY, PROMPT_DELETE, PROMPT_OVERWRITE, PROMPT_MENU, PROMPT_PROJECT_TYPE };
+enum { PROMPT_NONE, PROMPT_TEXT, PROMPT_DIRTY, PROMPT_DELETE, PROMPT_OVERWRITE, PROMPT_MENU,
+    PROMPT_PROJECT_TYPE, PROMPT_SAVE_AS_OVERWRITE };
 enum { TAB_ID = 100, ENTRY_ID = 200 };
 
 static const struct { uint32_t target; const char* name; } project_types[] = {
@@ -72,6 +75,8 @@ typedef struct {
     uint32_t log_count, panel_scroll, panel_scroll_limit, build_revision;
     GuiIdeBuildResult result;
     int prompt, action;
+    GuiFileDialog file_dialog;
+    int file_dialog_active, file_dialog_action;
     uint32_t menu_index, project_type_index;
     char input[GUI_PATH_MAX], clipboard[IDE_SOURCE_MAX];
     uint32_t clipboard_size;
@@ -91,6 +96,7 @@ typedef struct {
 static const struct { int action; const char* name; const char* key; } commands[] = {
     {NEW_PROJECT, "New project", "Ctrl+N"}, {OPEN_PROJECT, "Open project", "Ctrl+O"},
     {OPEN_RECENT, "Open last project", "Ctrl+Shift+O"},
+    {OPEN_SOURCE, "Open source file", ""}, {SAVE_AS, "Save source as", "Ctrl+Shift+S"},
     {NEW_SOURCE, "New source file", ""}, {NEW_FOLDER, "New folder", ""},
     {RENAME_ENTRY, "Rename selected entry", ""}, {DELETE_ENTRY, "Delete selected entry", ""},
     {REFRESH, "Refresh explorer", ""},
@@ -261,6 +267,47 @@ static int save(Ide* ide, Document* d) {
     status(ide, "Saved ");
     gui_append(ide->status, d->path, sizeof(ide->status));
     return 1;
+}
+
+static void save_as(Ide* ide, uint32_t overwrite) {
+    Document* d = current(ide);
+    const char* path = ide->file_dialog.result;
+    if (d == 0) return;
+    if (!ide_path(path, 0) || !ide_source(ide_leaf(path))) {
+        status(ide, "Save As requires an 8.3 .C or .H path under /DATA/project.");
+        return;
+    }
+    for (uint32_t i = 0U; i < TABS; i++) {
+        if (&ide->tabs[i] != d && ide_equal(ide->tabs[i].path, path)) {
+            status(ide, "That source file is already open in another tab.");
+            return;
+        }
+    }
+    if (ide_equal(d->path, path)) {
+        if (!dirty(d)) status(ide, "No changes to save.");
+        else (void)save(ide, d);
+        return;
+    }
+    gui_copy(ide->write.path, path, sizeof(ide->write.path));
+    ide->write.size = 0U;
+    ide->write.overwrite = overwrite;
+    for (uint32_t i = 0U; i < d->length; i++) {
+        if (d->crlf && d->text[i] == '\n') ide->write.data[ide->write.size++] = '\r';
+        ide->write.data[ide->write.size++] = d->text[i];
+    }
+    int result = gui_call(GUI_SERVICE_IDE_WRITE, &ide->write, 0U);
+    if (result == 1 && !overwrite) {
+        ide->prompt = PROMPT_SAVE_AS_OVERWRITE;
+        return;
+    }
+    if (result != 0) {
+        status(ide, "Save As failed; edits kept.");
+        return;
+    }
+    gui_copy(d->path, path, sizeof(d->path));
+    d->saved = d->revision;
+    status(ide, "Saved ");
+    gui_append(ide->status, d->path, sizeof(ide->status));
 }
 
 static int read_path(Ide* ide, const char* path) {
@@ -842,6 +889,45 @@ static void text_prompt(Ide* ide, int action) {
     ide->input[0] = '\0';
 }
 
+static void begin_file_dialog(Ide* ide, int action) {
+    char directory[GUI_PATH_MAX] = "/DATA";
+    const char* name = "";
+    Document* d = current(ide);
+    if (action != OPEN_PROJECT && ide->root[0] != '\0')
+        gui_copy(directory, ide->directory.path, sizeof(directory));
+    if (action == SAVE_AS && d != 0) {
+        uint32_t n;
+        gui_copy(directory, d->path, sizeof(directory));
+        n = ide_length(directory);
+        while (n > 1U && directory[n - 1U] != '/') n--;
+        if (n > 1U) n--;
+        directory[n] = '\0';
+        name = ide_leaf(d->path);
+    }
+    file_dialog_begin(&ide->file_dialog, action == OPEN_PROJECT ? FILE_DIALOG_FOLDER
+        : action == SAVE_AS ? FILE_DIALOG_SAVE : FILE_DIALOG_OPEN, directory, name);
+    ide->file_dialog_active = 1;
+    ide->file_dialog_action = action;
+}
+
+static void dialog_event(Ide* ide, const GuiEvent* event) {
+    int result = file_dialog_event(&ide->file_dialog, event);
+    if (result == FILE_DIALOG_ACTIVE) return;
+    ide->file_dialog_active = 0;
+    if (result == FILE_DIALOG_CANCELLED) { status(ide, "Cancelled."); return; }
+    ide_upper(ide->file_dialog.result);
+    if (ide->file_dialog_action == OPEN_PROJECT) {
+        if (!ide_path(ide->file_dialog.result, 1)) {
+            status(ide, "Select a project folder directly under /DATA.");
+            return;
+        }
+        gui_copy(ide->input, ide_leaf(ide->file_dialog.result), sizeof(ide->input));
+        project_switch(ide, 0);
+    } else if (ide->file_dialog_action == OPEN_SOURCE) {
+        (void)open_source(ide, ide->file_dialog.result);
+    } else save_as(ide, 0U);
+}
+
 static void project_action(Ide* ide, int action) {
     if (action == CLOSE_TAB) close_document(ide, ide->active);
     else if (action == QUIT) terminate(0U);
@@ -854,6 +940,7 @@ static void project_action(Ide* ide, int action) {
         if (read_recent(ide, ide->input)) project_switch(ide, 0);
         else status(ide, "No readable last project. Use Open and enter a project folder.");
     }
+    else if (action == OPEN_PROJECT) begin_file_dialog(ide, action);
     else text_prompt(ide, action);
 }
 
@@ -913,6 +1000,13 @@ static void command(Ide* ide, int action) {
                 uint32_t next = (ide->active < TABS ? ide->active + i : i - 1U) % TABS;
                 if (ide->tabs[next].path[0] != '\0') { ide->active = next; ide->focus = EDITOR; break; }
             }
+            return;
+        case OPEN_SOURCE:
+            begin_file_dialog(ide, action);
+            return;
+        case SAVE_AS:
+            if (d == 0) { status(ide, "Open a source file first."); return; }
+            begin_file_dialog(ide, action);
             return;
         case SAVE: case FIND: case GOTO: case REPLACE: case COMPLETE:
             if (d == 0) { status(ide, "Open a source file first."); return; }
@@ -1033,12 +1127,13 @@ static void prompt_key(Ide* ide, const GuiEvent* event, char lower) {
                 project_action(ide, action);
             }
             break;
-        case PROMPT_DELETE: case PROMPT_OVERWRITE:
+        case PROMPT_DELETE: case PROMPT_OVERWRITE: case PROMPT_SAVE_AS_OVERWRITE:
             if (lower == 'y' || lower == 'n') {
                 int prompt = ide->prompt;
                 ide->prompt = PROMPT_NONE;
                 if (lower == 'n') status(ide, "Cancelled.");
                 else if (prompt == PROMPT_DELETE) remove_entry(ide);
+                else if (prompt == PROMPT_SAVE_AS_OVERWRITE) save_as(ide, 1U);
                 else start_build(ide, 1U, 0);
             }
             break;
@@ -1195,7 +1290,7 @@ static void keyboard(Ide* ide, const GuiEvent* event) {
             case 'k': action = MENU; break;
             case 'e': action = SHOW_EXPLORER; break;
             case 'b': action = BUILD; break;
-            case 's': action = SAVE; break;
+            case 's': action = (event->modifiers & KEY_MOD_SHIFT) ? SAVE_AS : SAVE; break;
             case 'l': action = SHOW_OUTPUT; break;
             case 'd': action = SHOW_PROBLEMS; break;
             case 'f': action = FIND; break;
@@ -1529,10 +1624,11 @@ static void draw_popup(Ide* ide, uint32_t y) {
                 : (ide->action == RUN ? "[S] Save and run   [Esc] Cancel" : compiling
                     ? "[S] Save and build   [Esc] Cancel" : "[S] Save   [D] Discard   [Esc] Cancel"), sizeof(text));
         } else {
-            gui_copy(text, row == 0U ? (ide->prompt == PROMPT_DELETE ? "DELETE PROJECT ENTRY" : "REPLACE EXISTING OUTPUT")
+            gui_copy(text, row == 0U ? (ide->prompt == PROMPT_DELETE ? "DELETE PROJECT ENTRY"
+                : ide->prompt == PROMPT_SAVE_AS_OVERWRITE ? "REPLACE EXISTING SOURCE" : "REPLACE EXISTING OUTPUT")
                 : row == 2U ? "[Y] Confirm   [N/Esc] Cancel"
                 : (ide->prompt == PROMPT_DELETE ? ide->directory.entries[ide->entry].name
-                    : ide->result.output), sizeof(text));
+                    : ide->prompt == PROMPT_SAVE_AS_OVERWRITE ? ide->file_dialog.result : ide->result.output), sizeof(text));
         }
     } else if (ide->completing) {
         uint32_t visible = min(6U, ide->rows - top - 3U);
@@ -1554,6 +1650,14 @@ static void draw_popup(Ide* ide, uint32_t y) {
 }
 
 static int render(Ide* ide) {
+    if (ide->file_dialog_active) {
+        file_dialog_scene(&ide->file_dialog, &ide->scene, ide->window.width, ide->window.height);
+        if (!same_bytes(&ide->scene, &ide->previous_scene, sizeof(ide->scene))) {
+            if (gui_call(GUI_SERVICE_PRESENT, &ide->scene, 0U) != 0) return 0;
+            ide->previous_scene = ide->scene;
+        }
+        return 1;
+    }
     layout(ide);
     Document* d = current(ide);
     uint32_t line = d != 0 ? line_number(d, d->cursor) : 1U;
@@ -1652,10 +1756,13 @@ void _start(void) {
             polled = gui_call(GUI_SERVICE_POLL, &event, 0U);
             if (polled < 0) terminate(1U);
             if (polled == 0) break;
-            if (event.type == GUI_EVENT_KEY) keyboard(ide, &event);
+            if (ide->file_dialog_active && (event.type == GUI_EVENT_KEY || event.type == GUI_EVENT_CLICK))
+                dialog_event(ide, &event);
+            else if (event.type == GUI_EVENT_KEY) keyboard(ide, &event);
             else if (event.type == GUI_EVENT_CLICK) click(ide, event.id);
             else if (event.type == GUI_EVENT_CLOSE) {
                 ide->indexing = ide->completing = 0;
+                ide->file_dialog_active = 0;
                 ide->prompt = PROMPT_NONE;
                 command(ide, QUIT);
             } else if (event.type == GUI_EVENT_RESIZE) {
