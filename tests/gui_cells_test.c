@@ -14,6 +14,9 @@ int main(void) {
     assert(gui_cells_update(&grid, &update) == 0);
     assert(grid.cells[2][GUI_CELL_COLUMNS - 2U].codepoint == 'A');
     assert(grid.cells[2][GUI_CELL_COLUMNS - 1U].codepoint == 0xE9U);
+    update.cells[0].attributes = GUI_CELL_CARET | GUI_CELL_EDITABLE;
+    assert(gui_cells_update(&grid, &update) == 0);
+    assert(grid.cells[2][GUI_CELL_COLUMNS - 2U].attributes == (GUI_CELL_CARET | GUI_CELL_EDITABLE));
     previous = grid;
 
     update.count = 3U;

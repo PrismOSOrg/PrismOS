@@ -15,6 +15,8 @@
 #define GUI_CELL_BOLD 0x01U
 #define GUI_CELL_UNDERLINE 0x02U
 #define GUI_CELL_INVERSE 0x04U
+#define GUI_CELL_CARET 0x08U
+#define GUI_CELL_EDITABLE 0x10U
 #define GUI_BITMAP_WIDTH 512U
 #define GUI_BITMAP_HEIGHT 288U
 #define GUI_BITMAP_TRANSFER 128U
@@ -91,6 +93,7 @@ typedef struct {
 
 typedef struct {
     uint32_t type, id;
+    /* For a CELLS click, key_type packs the cell column and row into its low and high 16 bits. */
     int32_t key_type;
     char character;
     uint8_t modifiers;

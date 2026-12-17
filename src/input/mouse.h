@@ -14,13 +14,16 @@ typedef struct {
     int32_t dx;
     int32_t dy;
     uint8_t buttons;
+    /* Absolute events use dx/dy as unsigned 0..65535 screen coordinates. */
+    uint8_t absolute;
 } MouseEvent;
 
 /* Discard pending events and return the current button state. */
 uint8_t mouse_reset_events(void);
 
 /* Return 1 for an event, 0 if empty, or -1 after an overflow. On overflow,
- * pending events are discarded and event contains the current button state. */
+ * pending events are discarded; event contains the current buttons and, when
+ * available, the latest absolute position for resynchronization. */
 int mouse_poll_event(MouseEvent* event);
 
 #endif

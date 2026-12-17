@@ -141,7 +141,25 @@ enum {
     BCVM_OP_APP_WAIT_KEY_RELEASE = 0x5B,
     BCVM_OP_SYSTEM = 0x5C,
     BCVM_OP_APPLICATION = 0x5D,
+    /*
+     * Managed object values are opaque, nonzero 32-bit handles. NEW takes
+     * u8 class_id (1..32), u8 field_count (0..16), and pushes a zero-filled
+     * object. GET takes a u8 index and replaces the object with its field;
+     * SET takes a u8 index and pops value then object. CLASS replaces an
+     * object with its class_id. Invalid handles, indices and exhaustion fault.
+     * TRAP has no immediate and unconditionally faults.
+     */
+    BCVM_OP_OBJ_NEW = 0x5E,
+    BCVM_OP_OBJ_GET = 0x5F,
+    BCVM_OP_OBJ_SET = 0x60,
+    BCVM_OP_OBJ_CLASS = 0x61,
+    BCVM_OP_TRAP = 0x62,
+    /* GET/SET take a u16 slot and access zero-initialized per-VM storage. */
+    BCVM_OP_STATIC_GET = 0x63,
+    BCVM_OP_STATIC_SET = 0x64,
 };
+
+#define BCVM_STATIC_MAX 128U
 
 static inline int bcvm_restricted_opcode(uint8_t opcode) {
     return (opcode >= BCVM_OP_DRIVER_SERIAL_WRITE && opcode <= BCVM_OP_DRIVER_PCI_READ_BAR32)

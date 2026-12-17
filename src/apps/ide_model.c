@@ -1,11 +1,35 @@
 #include "apps/ide_model.h"
 #include "apps/application_api.h"
 
+#include "prism_gui_source.inc"
+
 const char* const ide_keywords[] = {
     "int", "int8", "int16", "int32", "uint8", "uint16", "uint32", "char",
-    "string", "float", "void", "struct", "class", "return", "if", "else",
-    "while", "for", "main", "print", "print_int", "print_char", "print_color",
-    "read_text", "file_read", "file_write", "file_append", "file_exists", 0
+    "string", "float", "void", "struct", "class", "interface", "where",
+    "public", "private", "protected", "virtual", "override", "abstract",
+    "static", "new", "this", "base", "null", "get", "set", "return", "if", "else",
+    "while", "for", "system", 0
+};
+
+const char* const ide_builtins[] = {
+    "main", "print", "print_int", "print_char", "print_color", "read_text", "print_input",
+    "input_int", "input_len", "input_eq", "string_len", "string_eq", "file_read", "file_write",
+    "file_append", "file_exists", "set_fullscreen", "app_should_quit", "read_key", "app_read_key",
+    "app_wait_key_release", "app_exit", "draw_pixel", "driver_service_call", "driver_service_find",
+    "driver_serial_write", "driver_serial_read", "driver_io_read8", "driver_io_write8",
+    "driver_mmio_read32", "driver_mmio_write32", "driver_pci_find", "driver_pci_read_config32",
+    "driver_pci_read_bar32", "driver_pci_claim", "driver_pci_enable", "driver_pci_disable",
+    "driver_pci_claim_io_bar", "driver_pci_claim_mmio_bar", "driver_pci_io_read",
+    "driver_pci_io_write", "driver_pci_mmio_read32", "driver_pci_mmio_write32",
+    "driver_dma_alloc", "driver_dma_alloc_below", "driver_dma_phys", "driver_dma_read",
+    "driver_dma_write", "driver_dma_free", "driver_should_stop", "driver_state_read",
+    "driver_state_write", "driver_pci_subscribe_irq", "driver_irq_read", "driver_irq_dropped",
+    "driver_irq_ack",
+#define IDE_BUILTIN_NAME(id, name, arity, arguments, result) #name,
+    PRISM_APPLICATION_CALLS(IDE_BUILTIN_NAME)
+    PRISM_GUI_CALLS(IDE_BUILTIN_NAME)
+#undef IDE_BUILTIN_NAME
+    0
 };
 
 const char ide_application_starter[] =
@@ -24,35 +48,59 @@ const char ide_application_starter[] =
     "}\n";
 
 const char ide_gui_layout[] =
-    "// Controls are stacked top to bottom. IDs connect them to MAIN.C.\n"
-    "void build_ui() {\n"
-    "    gui_title(\"Name Badge\");\n"
-    "    gui_label(1, \"Enter a name for your badge:\");\n"
-    "    gui_input(2, \"\");\n"
-    "    gui_button(3, \"Make badge\");\n"
-    "    gui_label(4, \"Badge not set yet.\");\n"
-    "    gui_button(5, \"Close\");\n"
+    "#include \"" IDE_GUI_LIBRARY "\"\n"
+    "\n"
+    "// Controls are stacked in the order they are added.\n"
+    "class BadgeView : IGuiEventHandler {\n"
+    "    private IGuiControl name;\n"
+    "    private IGuiControl badge;\n"
+    "\n"
+    "    public BadgeView(IGuiControl name, IGuiControl badge) {\n"
+    "        this.name = name;\n"
+    "        this.badge = badge;\n"
+    "    }\n"
+    "\n"
+    "    public int Build(GuiWindow window) {\n"
+    "        int result = window.SetTitle(\"Name Badge\");\n"
+    "        if (result != 0) { return result; }\n"
+    "        result = window.Add(new GuiLabel(1, \"Enter a name for your badge:\"));\n"
+    "        if (result != 0) { return result; }\n"
+    "        result = window.Add(this.name);\n"
+    "        if (result != 0) { return result; }\n"
+    "        result = window.Add(new GuiButton(3, \"Make badge\"));\n"
+    "        if (result != 0) { return result; }\n"
+    "        result = window.Add(this.badge);\n"
+    "        if (result != 0) { return result; }\n"
+    "        return window.Add(new GuiButton(5, \"Close\"));\n"
+    "    }\n"
+    "\n"
+    "    public int OnActivate(int id) {\n"
+    "        if (id == 5) { return 1; }\n"
+    "        if (id == 2) { id = 3; }\n"
+    "        if (id == 3) {\n"
+    "            string text = this.name.Text;\n"
+    "            if (string_len(text) == 0) {\n"
+    "                return this.badge.SetText(\"Type a name first.\");\n"
+    "            }\n"
+    "            return this.badge.SetText(text);\n"
+    "        }\n"
+    "        return 0;\n"
+    "    }\n"
     "}\n";
 
 const char ide_gui_starter[] =
     "#include \"" IDE_GUI_LAYOUT "\"\n"
     "\n"
     "int main() {\n"
-    "    build_ui();\n"
-    "    while (1) {\n"
-    "        int id = gui_wait();\n"
-    "        if (id == 5) { return 0; }\n"
-    "        if (id == 2) { id = 3; }\n"
-    "        if (id == 3) {\n"
-    "            string name = gui_text(2);\n"
-    "            if (string_len(name) == 0) {\n"
-    "                gui_set_text(4, \"Type a name first.\");\n"
-    "            } else {\n"
-    "                gui_set_text(4, name);\n"
-    "            }\n"
-    "        }\n"
-    "    }\n"
-    "    return 0;\n"
+    "    GuiWindow window = new GuiWindow();\n"
+    "    IGuiControl name = new GuiInput(2, \"\");\n"
+    "    IGuiControl badge = new GuiLabel(4, \"Badge not set yet.\");\n"
+    "    BadgeView view = new BadgeView(name, badge);\n"
+    "    int result = view.Build(window);\n"
+    "    if (result != 0) { return result; }\n"
+    "    result = window.Run(view);\n"
+    "    if (result == 1) { return 0; }\n"
+    "    return result;\n"
     "}\n";
 
 uint32_t ide_length(const char* text) {
@@ -253,6 +301,9 @@ uint32_t ide_token(const char* text, uint32_t available, int* kind) {
             if (next == c) break;
             if (next == '\\' && n < available && text[n] != '\n') n++;
         }
+    } else if (c == '#' && available > 1U && alpha(text[1])) {
+        *kind = IDE_DIRECTIVE;
+        while (n < available && ide_ident(text[n])) n++;
     } else if (alpha(c)) {
         *kind = IDE_IDENTIFIER;
         while (n < available && ide_ident(text[n])) n++;
@@ -260,6 +311,13 @@ uint32_t ide_token(const char* text, uint32_t available, int* kind) {
             uint32_t j = 0U;
             while (j < n && ide_keywords[i][j] == text[j]) j++;
             if (j == n && ide_keywords[i][j] == '\0') { *kind = IDE_KEYWORD; break; }
+        }
+        if (*kind == IDE_IDENTIFIER) {
+            for (uint32_t i = 0U; ide_builtins[i] != 0; i++) {
+                uint32_t j = 0U;
+                while (j < n && ide_builtins[i][j] == text[j]) j++;
+                if (j == n && ide_builtins[i][j] == '\0') { *kind = IDE_BUILTIN; break; }
+            }
         }
     } else if (digit(c)) {
         *kind = IDE_NUMBER;

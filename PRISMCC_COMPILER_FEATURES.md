@@ -13,7 +13,8 @@ This document describes the current feature set of the in-OS PrismCC compiler an
   same in-OS compiler. Application projects use a restricted runtime with
   an opt-in versioned API; not all legacy built-ins below apply to them.
   [GUI Application projects](docs/PRISMOS_GUI_APPLICATIONS.md) use the same
-  compiler with desktop-specific layout and activation APIs.
+  compiler with desktop-specific layout and activation APIs. New GUI projects
+  include the [PrismGUI object-oriented library](docs/PRISMGUI.md).
 
 PrismCC compiles a C-like subset into BCVM bytecode packaged in the Prism app format.
 
@@ -28,18 +29,18 @@ PrismCC compiles a C-like subset into BCVM bytecode packaged in the Prism app fo
 - `void` (function return type)
 - `int[N]` fixed-size arrays
 - `struct` types with integer/string/float fields
+- Class reference types and fixed-size arrays of class references
 
 Notes:
 - Integer aliases currently map to VM 32-bit integer behavior.
 - Floats use fixed-point scaling (`1000`).
 - String values are first-class VM values (descriptors).
-- Local variable limit per function: 64.
+- Local variable limit per function: 512.
 
 ## Language: Functions and Calls
 
 - User-defined functions are supported.
-- Function parameters are supported (`int` and `string`).
-- Function parameters are supported (`int`/integer aliases, `char`, `string`, `float`).
+- Function parameters support scalar and class reference types.
 - Return values are supported.
 - `void` methods are supported (`void name(...) { ... }`).
 - Method overloading is supported by signature:
@@ -126,6 +127,151 @@ interface remains available.
   - `string`
 - Struct variables are value containers backed by VM heap arrays.
 - Struct initializers are not supported yet (declare first, then assign fields).
+
+## Classes
+
+The in-OS compiler and PrismIDE support a C#-inspired class subset. For a
+complete example see [classes_prismcc.c](examples/classes_prismcc.c).
+
+```c
+class Counter {
+    public int Value { get; private set; }
+    public static int Created { get; private set; }
+    public Counter(int initial) {
+        this.Value = initial;
+        Counter.Created = Counter.Created + 1;
+    }
+    public virtual int Next() {
+        this.Value = this.Value + 1;
+        return this.Value;
+    }
+}
+
+int main() {
+    Counter counter = new Counter(3);
+    Counter same = counter;
+    return same.Next();
+}
+```
+
+- Classes are reference types. Assignments, arguments, returns and fields copy
+  references, not objects. Uninitialized class variables and fields are
+  `null`; compare references with `==` or `!=`. Dereferencing null faults the
+  VM. Class locals can also be fixed-size arrays, e.g. `Counter items[4];`.
+- Members are `private` by default, or explicitly `public`, `private`, or
+  `protected`. Methods access fields and methods using `this`, or by name.
+  An old data-only class with no modifiers, methods or base class retains
+  public fields; `class Point p;` constructs its default instance for
+  compatibility. In contrast, `Point p;` starts null.
+- Constructors have the class name, can be overloaded, and may initialize a
+  base constructor with `: base(arguments)`. When none is declared, a public
+  parameterless constructor is supplied. The base parameterless constructor
+  is called implicitly when no base initializer is given.
+- A class has at most one base class, which must be defined first. Use
+  `virtual`, `override`, and `abstract` methods for runtime dispatch; an
+  abstract class cannot be instantiated, and concrete descendants must
+  implement inherited abstract methods. An override has the same signature,
+  return type, and accessibility as its base method. `base.Method()` calls the
+  base implementation directly. Overloads select the most specific compatible
+  class parameter; incomparable matches are errors. Numeric arguments must
+  match the declared parameter type; integer-to-float conversion is not
+  applied to calls.
+- Properties have `get` and/or `set` accessors, either both automatic
+  (`public int Value { get; private set; }`) or with explicit bodies
+  (`get { return this.field; } set { this.field = value; }`). An accessor
+  can have a more restrictive access modifier when both accessors exist.
+  Properties can be `virtual`, `abstract`, or `override`; `base.Value` calls
+  the base accessor directly. Interface properties are dispatched through
+  their implementing accessors. Each automatic instance property uses one
+  field slot. A getter-only automatic property has no writable accessor,
+  even inside its constructor.
+- `static` fields, methods, and properties belong to the type rather than an
+  instance: use `Counter.Created`, or the member name inside the class.
+  Static fields and automatic properties start at zero (null for class
+  references) and each constructed generic type has separate storage. Static
+  storage is shared by calls in one VM, preserved across GUI activations, and
+  isolated between windows or separate runs. Static members cannot be virtual
+  and require a type-qualified or unqualified access, not an instance.
+  Isolated driver packages support static methods and explicit static
+  properties, but **not static fields or automatic static properties**;
+  their callback heaps are separate. The driver verifier rejects static-storage
+  bytecodes.
+- Objects, arrays and dynamic strings are managed per VM. A conservative
+  tracing collector follows references through live stacks, frames, static
+  storage, objects and arrays, including cycles. It may retain values that resemble live
+  handles; allocation faults rather than overwriting live values when a heap
+  limit is reached. GUI windows and isolated drivers have separate VM heaps.
+
+This is not the full C# language: property or field initializers, expression-bodied
+accessors, indexers, compound assignments/increments on properties,
+static constructors/classes, destructors/finalizers, downcasts, reflection, namespaces, and `this(...)`
+constructor chaining are not implemented. Class fields and
+function/method signatures cannot contain arrays. Methods with the same
+signature as an inherited method must explicitly override it; hiding is not
+supported. Class sources must be compiled with the in-OS compiler, not the
+standalone host compiler, and class packages require an updated PrismOS kernel.
+
+## Interfaces
+
+Interfaces define public method signatures and can inherit multiple
+interfaces. A class can implement multiple interfaces after its optional base
+class. Each concrete class must provide public methods with matching parameter
+and return types; implementations may be inherited. Interface references can
+hold implementing objects and dispatch calls to the actual implementation,
+including virtual overrides.
+
+```c
+interface IView { int Draw(); }
+
+class Button : IView {
+    public int Draw() { return 1; }
+}
+
+int main() {
+    IView view = new Button();
+    return view.Draw();
+}
+```
+
+Interface and base-class definitions must appear before the types that inherit
+them. Default implementations, explicit implementations,
+and casts or runtime type tests are not supported.
+
+## Generic classes and interfaces
+
+Classes and interfaces may declare up to four type parameters, including
+multiple parameters and nested constructed types. Type arguments can be
+integer aliases, `char`, `float`, `string`, classes, or interfaces. Different
+constructed types are distinct and invariant.
+
+```c
+interface IValue<T> { T Get(); }
+
+class Box<T> : IValue<T> {
+    private T value;
+    public Box(T initial) { this.value = initial; }
+    public T Get() { return this.value; }
+}
+
+int main() {
+    IValue<int> value = new Box<int>(42);
+    return value.Get();
+}
+```
+
+Optional `where T : Type`, `where T : class`, and `where T : new()`
+constraints can be combined with commas and repeated for different
+parameters. Type constraints require a compatible class or interface.
+`class` accepts class/interface references or `string`; `new()` requires a
+public parameterless constructor on a defined, non-abstract class, or an
+integer or float type. A constrained class argument must be defined before
+its constructor can be checked.
+
+The compiler specializes each constructed type at compile time. Bodies and
+constraints are checked when the type is used, not when an unused generic
+definition is declared. This differs from C#'s generic type checking and
+runtime representation. Generic methods, variance, `struct`/`notnull`/`unmanaged`
+constraints, and the rest of C#'s generic features are not implemented.
 
 ## Built-ins: Console and Input
 
@@ -242,7 +388,7 @@ The standalone host tool `make prismcc` remains the minimal one-function app com
 
 ## Arrays
 
-- Fixed-size declaration with constant positive size (`int a[16];`, `float a[16];`, `string a[16];`, `struct T a[16];`)
+- Fixed-size declaration with constant positive size (`int a[16];`, `float a[16];`, `string a[16];`, `struct T a[16];`, `Counter a[16];`)
 - Zero-initialized when created
 - Indexed read/write:
   - `x = a[i];`
@@ -261,6 +407,15 @@ Compiler-side limits:
 - Max locals: 512
 - Max functions: 64
 - Max call patch sites: 256
+- Max classes, interfaces, and constructed generic types combined: 32;
+  max generic definitions: 16; max type parameters per definition: 4;
+  max nested type parsing/specialization depth: 12
+- Max class and interface methods/constructors combined: 64 (each property
+  accessor counts as a method); max properties: 64; max instance fields per
+  class: 16 including inherited and automatic-property backing fields; max
+  parameters per method: 16
+- Max static fields and automatic-property backing fields combined: 128 per VM
+- Max class method call sites: 256
 
 VM-side limits:
 - Stack entries: 256
@@ -269,6 +424,7 @@ VM-side limits:
 - Input buffer: 127 chars
 - Heap string slots: 64 (data pool 4096 bytes)
 - Heap array slots: 64 (cell pool 1024 int cells)
+- Heap object slots: 128 (up to 16 fields each)
 
 ## Shell Workflow
 
@@ -307,7 +463,7 @@ Usage example:
 - No global variables
 - No module/import system
 - No separate object/link pipeline yet (includes are textual expansion)
-- No dynamic array type beyond fixed `int[N]`
+- No dynamic array type beyond fixed-size arrays
 - No struct fields of type array or nested struct yet
 - No string interpolation/format library yet
 - Filesystem built-ins currently use simple status returns; richer error model is pending

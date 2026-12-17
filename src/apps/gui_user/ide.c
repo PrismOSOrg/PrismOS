@@ -17,7 +17,7 @@
 #define LOG_WIDTH 192U
 #define SUGGESTIONS 12U
 #define INDEX_FILES 8U
-#define INDEX_BYTES 4096U
+#define INDEX_BYTES IDE_SOURCE_MAX
 
 #define INK 0xE8E8E8U
 #define MUTED 0xB8B8B8U
@@ -39,7 +39,7 @@ enum {
 };
 enum { PROMPT_NONE, PROMPT_TEXT, PROMPT_DIRTY, PROMPT_DELETE, PROMPT_OVERWRITE, PROMPT_MENU,
     PROMPT_PROJECT_TYPE, PROMPT_SAVE_AS_OVERWRITE };
-enum { TAB_ID = 100, ENTRY_ID = 200 };
+enum { TAB_ID = 100, ENTRY_ID = 200, EDITOR_CELLS_ID = 500 };
 
 static const struct { uint32_t target; const char* name; } project_types[] = {
     {IDE_TARGET_APP, "1  PrismCC APP (legacy bytecode)"},
@@ -77,12 +77,12 @@ typedef struct {
     int prompt, action;
     GuiFileDialog file_dialog;
     int file_dialog_active, file_dialog_action;
-    uint32_t menu_index, project_type_index;
+    uint32_t menu_index, project_type_index, input_cursor;
     char input[GUI_PATH_MAX], clipboard[IDE_SOURCE_MAX];
     uint32_t clipboard_size;
     Suggestion choices[SUGGESTIONS];
     uint32_t choice, choices_count, prefix_start, prefix_end, prefix_length, index_entry, indexed;
-    int completing, indexing;
+    int completing, indexing, completion_manual;
     char prefix[32];
     GuiWindowInfo window;
     uint32_t columns, rows, editor_x, editor_rows, explorer_rows, panel_y;
@@ -111,7 +111,7 @@ static const struct { int action; const char* name; const char* key; } commands[
     {SHOW_OUTPUT, "Toggle Output", "Ctrl+L"}, {SHOW_PROBLEMS, "Show Problems", "Ctrl+D"},
     {SHOW_EXPLORER, "Focus Files / Editor", "Ctrl+E"}, {NEXT_TAB, "Next document tab", "Ctrl+Tab"},
     {FIND, "Find text", "Ctrl+F"}, {REPLACE, "Replace next match", "Ctrl+R"},
-    {GOTO, "Go to line", "Ctrl+G"}, {COMPLETE, "Lexical completion", "Ctrl+Space"},
+    {GOTO, "Go to line", "Ctrl+G"}, {COMPLETE, "Show completions", "Ctrl+Space"},
     {CLOSE_TAB, "Close document", "Ctrl+W"}, {QUIT, "Close PrismIDE", "Ctrl+Q"},
     {HELP, "Editor shortcut help", ""}
 };
@@ -452,6 +452,20 @@ static void project_switch(Ide* ide, int create) {
             return;
         }
         if (project.target == IDE_TARGET_GUI) {
+            if (!ide_join(ide->write.path, root, IDE_GUI_LIBRARY)) {
+                status(ide, "Invalid GUI library path.");
+                return;
+            }
+            ide->write.size = ide_length(ide_gui_library);
+            if (ide->write.size > sizeof(ide->write.data)) {
+                status(ide, "GUI library exceeds the project file limit.");
+                return;
+            }
+            bytes(ide->write.data, ide_gui_library, ide->write.size);
+            if (gui_call(GUI_SERVICE_IDE_WRITE, &ide->write, 0U) != 0) {
+                status(ide, "Could not write PRISMGUI.H in the new project folder.");
+                return;
+            }
             if (!ide_join(ide->write.path, root, IDE_GUI_LAYOUT)) {
                 status(ide, "Invalid GUI layout path.");
                 return;
@@ -796,9 +810,20 @@ static int find_next(Ide* ide, Document* d) {
     return 0;
 }
 
+static int prefix_matches(const char* prefix, const char* text, uint32_t length) {
+    for (uint32_t i = 0U; i < length; i++) {
+        char a = prefix[i], b = text[i];
+        if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+        if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
 static void add_suggestion(Ide* ide, const char* text, uint32_t n, const char* detail) {
     if (ide->choices_count == SUGGESTIONS || n >= sizeof(ide->choices[0].text)
-        || n <= ide->prefix_length || !same_bytes(ide->prefix, text, ide->prefix_length)) return;
+        || n < ide->prefix_length || !prefix_matches(ide->prefix, text, ide->prefix_length)
+        || (n == ide->prefix_length && same_bytes(ide->prefix, text, n))) return;
     for (uint32_t i = 0U; i < ide->choices_count; i++)
         if (ide_length(ide->choices[i].text) == n && same_bytes(ide->choices[i].text, text, n)) return;
     Suggestion* choice = &ide->choices[ide->choices_count++];
@@ -816,10 +841,36 @@ static void scan_symbols(Ide* ide, const char* text, uint32_t size, const char* 
     }
 }
 
-static void completion_start(Ide* ide, Document* d) {
+static int completion_context(const Document* d) {
+    uint32_t end = line_end(d, d->cursor);
+    for (uint32_t i = line_start(d, d->cursor); i < d->cursor;) {
+        int kind;
+        uint32_t n = ide_token(d->text + i, end - i, &kind);
+        if (d->cursor <= i + n && (kind == IDE_STRING || kind == IDE_COMMENT || kind == IDE_DIRECTIVE))
+            return 0;
+        i += n;
+    }
+    return 1;
+}
+
+static int application_builtin(const char* text) {
+#define CHECK_API(id, name, arity, argument, result) if (ide_equal(text, #name)) return 1;
+    PRISM_APPLICATION_CALLS(CHECK_API)
+    PRISM_GUI_CALLS(CHECK_API)
+#undef CHECK_API
+    return 0;
+}
+
+static void completion_start(Ide* ide, Document* d, int manual) {
     uint32_t start = d->cursor, end = d->cursor;
+    ide->completing = ide->indexing = 0;
+    if (!completion_context(d)) {
+        if (manual) status(ide, "Completion is unavailable inside strings, comments or directives.");
+        return;
+    }
     while (start != 0U && ide_ident(d->text[start - 1U])) start--;
     while (end < d->length && ide_ident(d->text[end])) end++;
+    if (start < d->cursor && d->text[start] >= '0' && d->text[start] <= '9') return;
     if (d->cursor - start >= sizeof(ide->prefix)) {
         status(ide, "Completion prefix is too long.");
         return;
@@ -828,8 +879,10 @@ static void completion_start(Ide* ide, Document* d) {
     ide->prefix_end = end;
     ide->prefix_length = d->cursor - start;
     bytes(ide->prefix, d->text + start, ide->prefix_length);
+    ide->prefix[ide->prefix_length] = '\0';
     ide->choice = ide->choices_count = ide->index_entry = ide->indexed = 0U;
     ide->completing = 1;
+    ide->completion_manual = manual;
     ide->indexing = ide->directory.count != 0U;
     scan_symbols(ide, d->text, d->length, ide_leaf(d->path));
     for (uint32_t i = 0U; i < TABS; i++) {
@@ -839,6 +892,9 @@ static void completion_start(Ide* ide, Document* d) {
     }
     for (uint32_t i = 0U; ide_keywords[i] != 0; i++)
         add_suggestion(ide, ide_keywords[i], ide_length(ide_keywords[i]), "language");
+    for (uint32_t i = 0U; ide_builtins[i] != 0; i++)
+        if (!application_builtin(ide_builtins[i]))
+            add_suggestion(ide, ide_builtins[i], ide_length(ide_builtins[i]), "built-in");
     if (ide->project.api_version != 0U) {
 #define SUGGEST_API(id, name, arity, argument, result) \
     if ((id) != APP_API_WRITE || ide->project.target != IDE_TARGET_GUI) \
@@ -849,6 +905,7 @@ static void completion_start(Ide* ide, Document* d) {
         } else add_suggestion(ide, "read_key", sizeof("read_key") - 1U, "App API v1");
 #undef SUGGEST_API
     }
+    if (!manual && !ide->indexing && ide->choices_count == 0U) ide->completing = 0;
 }
 
 static void complete_index(Ide* ide) {
@@ -862,15 +919,19 @@ static void complete_index(Ide* ide) {
         while (slot < TABS && !ide_equal(ide->tabs[slot].path, path)) slot++;
         if (slot != TABS) continue;
         ide->indexed++;
-        if (read_path(ide, path) && ide->read.size == ide->read.total && ide->read.total <= INDEX_BYTES) {
+        if (!read_path(ide, path)) {
+            status(ide, "Completion could not read a project source file.");
+        } else if (ide->read.size == ide->read.total && ide->read.total <= INDEX_BYTES) {
             uint32_t length;
             int crlf;
             if (ide_text_decode(0, (const char*)ide->read.data, ide->read.size, &length, &crlf) == IDE_TEXT_OK)
                 scan_symbols(ide, (const char*)ide->read.data, ide->read.size, entry->name);
-        }
+            else status(ide, "Completion skipped a source file with unsupported text.");
+        } else status(ide, "Completion could not read the entire project source file.");
         return;
     }
     ide->indexing = 0;
+    if (!ide->completion_manual && ide->choices_count == 0U) ide->completing = 0;
 }
 
 static int save_all(Ide* ide) {
@@ -887,6 +948,7 @@ static void text_prompt(Ide* ide, int action) {
     ide->action = action;
     ide->prompt = PROMPT_TEXT;
     ide->input[0] = '\0';
+    ide->input_cursor = 0U;
 }
 
 static void begin_file_dialog(Ide* ide, int action) {
@@ -1014,7 +1076,7 @@ static void command(Ide* ide, int action) {
             if (action == SAVE) {
                 if (dirty(d)) (void)save(ide, d);
                 else status(ide, "No changes to save.");
-            } else if (action == COMPLETE) completion_start(ide, d);
+            } else if (action == COMPLETE) completion_start(ide, d, 1);
             else if (action == REPLACE && ide->find[0] != '\0') {
                 if (find_next(ide, d)) text_prompt(ide, REPLACE);
             } else text_prompt(ide, action == REPLACE ? FIND_REPLACE : action);
@@ -1108,11 +1170,22 @@ static void prompt_key(Ide* ide, const GuiEvent* event, char lower) {
         case PROMPT_TEXT: {
             uint32_t n = ide_length(ide->input);
             if (key == KEY_EVENT_ENTER) submit_text(ide);
-            else if (key == KEY_EVENT_BACKSPACE && n != 0U) ide->input[n - 1U] = '\0';
+            else if (key == KEY_EVENT_LEFT && ide->input_cursor != 0U) ide->input_cursor--;
+            else if (key == KEY_EVENT_RIGHT && ide->input_cursor < n) ide->input_cursor++;
+            else if (key == KEY_EVENT_HOME) ide->input_cursor = 0U;
+            else if (key == KEY_EVENT_END) ide->input_cursor = n;
+            else if ((key == KEY_EVENT_BACKSPACE && ide->input_cursor != 0U)
+                || (key == KEY_EVENT_DELETE && ide->input_cursor < n)) {
+                if (key == KEY_EVENT_BACKSPACE) ide->input_cursor--;
+                for (uint32_t i = ide->input_cursor; i < n; i++) ide->input[i] = ide->input[i + 1U];
+            }
             else if (key == KEY_EVENT_CHARACTER && event->character >= 32 && event->character <= 126
                 && !(event->modifiers & (KEY_MOD_ALT | KEY_MOD_CTRL))) {
                 if (n + 1U == sizeof(ide->input)) status(ide, "Input limit reached.");
-                else { ide->input[n] = event->character; ide->input[n + 1U] = '\0'; }
+                else {
+                    for (uint32_t i = n + 1U; i > ide->input_cursor; i--) ide->input[i] = ide->input[i - 1U];
+                    ide->input[ide->input_cursor++] = event->character;
+                }
             }
             break;
         }
@@ -1266,20 +1339,24 @@ static void keyboard(Ide* ide, const GuiEvent* event) {
     Document* d = current(ide);
     int key = event->key_type;
     if (ide->completing && d != 0) {
-        if (key == KEY_EVENT_UP || key == KEY_EVENT_DOWN) {
+        if (ide->choices_count != 0U && !(event->modifiers & (KEY_MOD_CTRL | KEY_MOD_ALT | KEY_MOD_SHIFT))
+            && (key == KEY_EVENT_UP || key == KEY_EVENT_DOWN)) {
             if (key == KEY_EVENT_UP && ide->choice > 0U) ide->choice--;
             if (key == KEY_EVENT_DOWN && ide->choice + 1U < ide->choices_count) ide->choice++;
             return;
         }
-        ide->completing = ide->indexing = 0;
-        if (lower == 27) return;
-        if (key == KEY_EVENT_ENTER) {
-            if (ide->choices_count != 0U) {
-                const char* completion = ide->choices[ide->choice].text;
-                (void)edit(ide, d, ide->prefix_start, ide->prefix_end, completion, ide_length(completion));
-            }
+        if (lower == 27 && !(event->modifiers & (KEY_MOD_CTRL | KEY_MOD_ALT))) {
+            ide->completing = ide->indexing = 0;
             return;
         }
+        if (ide->choices_count != 0U && !(event->modifiers & (KEY_MOD_CTRL | KEY_MOD_ALT | KEY_MOD_SHIFT))
+            && (key == KEY_EVENT_ENTER || (key == KEY_EVENT_CHARACTER && event->character == '\t'))) {
+            const char* completion = ide->choices[ide->choice].text;
+            ide->completing = ide->indexing = 0;
+            (void)edit(ide, d, ide->prefix_start, ide->prefix_end, completion, ide_length(completion));
+            return;
+        }
+        ide->completing = ide->indexing = 0;
     }
     if (event->modifiers & KEY_MOD_CTRL) {
         int action = NONE;
@@ -1324,7 +1401,16 @@ static void keyboard(Ide* ide, const GuiEvent* event) {
         } else if ((key == KEY_EVENT_DOWN || key == KEY_EVENT_PAGE_DOWN)
             && ide->panel_scroll < ide->panel_scroll_limit) ide->panel_scroll++;
         else if (ide->panel == PANEL_RUN && run_waiting(ide)) run_key(ide, event);
-    } else if (d != 0) editor_key(ide, d, event, lower);
+    } else if (d != 0) {
+        uint32_t revision = d->revision;
+        int trigger = !(event->modifiers & (KEY_MOD_CTRL | KEY_MOD_ALT))
+            && ((key == KEY_EVENT_CHARACTER && (ide_ident(event->character) || event->character == '.'))
+                || (key == KEY_EVENT_BACKSPACE && d->cursor != 0U
+                    && (ide_ident(d->text[d->cursor - 1U]) || d->text[d->cursor - 1U] == '.')));
+        editor_key(ide, d, event, lower);
+        if (trigger && d->revision != revision && d->anchor == NO_ANCHOR)
+            completion_start(ide, d, 0);
+    }
 }
 
 static void label_number(char* label, uint32_t capacity, uint32_t n) {
@@ -1378,13 +1464,13 @@ static void layout(Ide* ide) {
     }
     ide->explorer_rows = ide->editor_x != 0U ? min(ide->editor_rows - 3U, GUI_FILES_PER_PAGE) : 0U;
     if (ide->columns != 0U && ide->rows != 0U)
-        gui_component(&ide->scene, GUI_COMPONENT_CELLS, 0U, 0U, TOOL_HEIGHT,
+        gui_component(&ide->scene, GUI_COMPONENT_CELLS, EDITOR_CELLS_ID, 0U, TOOL_HEIGHT,
             (uint16_t)(ide->columns * 8U), (uint16_t)(ide->rows * 16U), "");
     if (ide->explorer_rows != 0U) {
         if (ide->entry < ide->explorer_top) ide->explorer_top = ide->entry;
         if (ide->entry >= ide->explorer_top + ide->explorer_rows)
             ide->explorer_top = ide->entry - ide->explorer_rows + 1U;
-        if (ide->prompt == PROMPT_NONE && !ide->completing && ide->editor_x >= 13U) {
+        if (ide->prompt == PROMPT_NONE && ide->editor_x >= 13U) {
             for (uint32_t i = 0U; i < ide->explorer_rows && ide->explorer_top + i < ide->directory.count; i++) {
                 uint32_t index = ide->explorer_top + i;
                 gui_component(&ide->scene, GUI_COMPONENT_TOOL, ENTRY_ID + index, 0U,
@@ -1460,7 +1546,7 @@ static void draw_source(Ide* ide, Document* d, uint32_t row, uint32_t start) {
     x += gutter;
     selection(d, &from, &to);
     static const uint32_t colors[] = {MUTED, INK, 0x96C6FFU, 0xFFBD98U,
-        0xB0E4AAU, 0x92B89AU, 0xC8BDD9U};
+        0xB0E4AAU, 0x92B89AU, 0xC8BDD9U, 0xE2C58FU, 0xC8A6E8U};
     uint32_t col = 0U;
     for (uint32_t i = start; i < end && col < d->left + last_x - x;) {
         int kind;
@@ -1469,15 +1555,17 @@ static void draw_source(Ide* ide, Document* d, uint32_t row, uint32_t start) {
             char c = d->text[i];
             uint32_t w = cell_width(c, col);
             uint32_t cbg = from <= i && i < to ? SELECT_BG : bg;
-            uint8_t caret = d->cursor == i && ide->focus == EDITOR ? GUI_CELL_INVERSE : 0U;
+            uint8_t caret = d->cursor == i && ide->focus == EDITOR
+                && ide->prompt == PROMPT_NONE ? GUI_CELL_CARET : 0U;
             for (uint32_t j = 0U; j < w; j++, col++) {
                 if (col >= d->left) put(ide, x + col - d->left, c, colors[kind], cbg, j == 0U ? caret : 0U);
             }
             i++;
         }
     }
-    if (col >= d->left && col - d->left < last_x - x && d->cursor == end && ide->focus == EDITOR)
-        put(ide, x + col - d->left, ' ', ACCENT, bg, GUI_CELL_INVERSE);
+    if (col >= d->left && col - d->left < last_x - x && d->cursor == end
+        && ide->focus == EDITOR && ide->prompt == PROMPT_NONE)
+        put(ide, x + col - d->left, ' ', ACCENT, bg, GUI_CELL_CARET);
 }
 
 static const char* panel_line(Ide* ide, uint32_t i, char location[LOG_WIDTH]) {
@@ -1577,10 +1665,69 @@ static void draw_footer(Ide* ide, Document* d, uint32_t row, uint32_t line) {
         } else gui_append(text, "Ctrl+N New  Ctrl+O Open", sizeof(text));
         line_text(ide, 1U, ide->columns, text, ACCENT, TOOL_BG);
     } else line_text(ide, 1U, ide->columns, ide->status[0] != '\0' ? ide->status
-        : "Ctrl+K Menu  |  Ctrl+Space lexical completion", INK, TOOL_BG);
+        : "Ctrl+K Menu  |  Ctrl+Space completion  |  Tab accepts", INK, TOOL_BG);
+}
+
+typedef struct {
+    uint32_t x, y, width, height, first;
+} CompletionBox;
+
+static int completion_box(const Ide* ide, const Document* d, CompletionBox* box) {
+    if (!ide->completing || d == 0 || ide->editor_rows < 2U || ide->columns <= ide->editor_x)
+        return 0;
+    uint32_t line = line_number(d, d->cursor);
+    uint32_t gutter = ide->columns - ide->editor_x > 7U ? 7U : 0U;
+    uint32_t text_x = ide->editor_x + gutter;
+    uint32_t col = visual_column(d, line_start(d, d->cursor), d->cursor);
+    if (line <= d->top || line > d->top + ide->editor_rows || col < d->left
+        || col - d->left >= ide->columns - text_x) return 0;
+    uint32_t caret_y = line - d->top - 1U;
+    uint32_t below = ide->editor_rows - caret_y - 1U, above = caret_y;
+    uint32_t wanted = min(6U, ide->choices_count != 0U ? ide->choices_count : 1U);
+    uint32_t available = below < wanted && above > below ? above : below;
+    if (available == 0U) return 0;
+    box->height = min(wanted, available);
+    box->y = below < wanted && above > below ? caret_y - box->height : caret_y + 1U;
+    box->width = min(42U, ide->columns - text_x);
+    box->x = text_x + col - d->left;
+    if (box->x + box->width > ide->columns) box->x = ide->columns - box->width;
+    box->first = ide->choice < box->height ? 0U : ide->choice - box->height + 1U;
+    return 1;
+}
+
+static void draw_completion(Ide* ide, uint32_t y) {
+    CompletionBox box;
+    if (!completion_box(ide, current(ide), &box) || y < box.y || y >= box.y + box.height) return;
+    uint32_t index = box.first + y - box.y;
+    char text[LOG_WIDTH];
+    if (ide->choices_count == 0U) {
+        gui_copy(text, ide->indexing ? "Scanning project..." : "No matches", sizeof(text));
+    } else if (index < ide->choices_count) {
+        gui_copy(text, index == ide->choice ? "> " : "  ", sizeof(text));
+        gui_append(text, ide->choices[index].text, sizeof(text));
+        gui_append(text, "  ", sizeof(text));
+        gui_append(text, ide->choices[index].detail, sizeof(text));
+    } else return;
+    uint32_t bg = ide->choices_count != 0U && index == ide->choice ? SELECT_BG : TOOL_BG;
+    fill(ide, box.x, box.x + box.width, bg);
+    line_text(ide, box.x, box.x + box.width, text, INK, bg);
+}
+
+static void prompt_input_view(const Ide* ide, uint32_t* text_x, uint32_t* end,
+    uint32_t* top, uint32_t* first) {
+    uint32_t x = ide->columns > 60U ? (ide->columns - 60U) / 2U : 0U;
+    *end = min(x + 60U, ide->columns);
+    *top = ide->rows > 12U ? 2U : 0U;
+    *text_x = min(x + 3U, *end);
+    uint32_t width = *end - *text_x;
+    *first = width != 0U && ide->input_cursor >= width ? ide->input_cursor - width + 1U : 0U;
 }
 
 static void draw_popup(Ide* ide, uint32_t y) {
+    if (ide->prompt == PROMPT_NONE) {
+        draw_completion(ide, y);
+        return;
+    }
     if (ide->rows < 4U) return;
     uint32_t top = ide->rows > 12U ? 2U : 0U;
     uint32_t x = ide->columns > 60U ? (ide->columns - 60U) / 2U : 0U;
@@ -1612,10 +1759,10 @@ static void draw_popup(Ide* ide, uint32_t y) {
         if (ide->prompt == PROMPT_TEXT) {
             if (row == 0U) gui_copy(text, prompt_label(ide->action), sizeof(text));
             else if (row == 1U) {
-                uint32_t length = ide_length(ide->input), visible = end > x + 4U ? end - x - 4U : 1U;
+                uint32_t text_x, input_end, input_top, first;
+                prompt_input_view(ide, &text_x, &input_end, &input_top, &first);
                 gui_copy(text, "> ", sizeof(text));
-                gui_append(text, ide->input + (length > visible ? length - visible : 0U), sizeof(text));
-                gui_append(text, "_", sizeof(text));
+                gui_append(text, ide->input + first, sizeof(text));
             } else gui_copy(text, "Enter accepts | Esc cancels", sizeof(text));
         } else if (ide->prompt == PROMPT_DIRTY) {
             int compiling = ide->action == BUILD || ide->action == RUN;
@@ -1630,23 +1777,16 @@ static void draw_popup(Ide* ide, uint32_t y) {
                 : (ide->prompt == PROMPT_DELETE ? ide->directory.entries[ide->entry].name
                     : ide->prompt == PROMPT_SAVE_AS_OVERWRITE ? ide->file_dialog.result : ide->result.output), sizeof(text));
         }
-    } else if (ide->completing) {
-        uint32_t visible = min(6U, ide->rows - top - 3U);
-        uint32_t first = ide->choice < visible ? 0U : ide->choice - visible + 1U;
-        if (row == 0U) gui_copy(text, ide->indexing ? "LEXICAL COMPLETION (indexing...)"
-            : "LEXICAL COMPLETION  |  arrows + Enter", sizeof(text));
-        else if (row == 1U && ide->choices_count == 0U)
-            gui_copy(text, ide->indexing ? "Scanning visible project files..." : "No matches. Esc dismisses.", sizeof(text));
-        else if (row <= visible && first + row - 1U < ide->choices_count) {
-            uint32_t index = first + row - 1U;
-            gui_copy(text, index == ide->choice ? "> " : "  ", sizeof(text));
-            gui_append(text, ide->choices[index].text, sizeof(text));
-            gui_append(text, "   ", sizeof(text));
-            gui_append(text, ide->choices[index].detail, sizeof(text));
-        } else return;
     } else return;
     fill(ide, x, end, row == 0U ? SELECT_BG : TOOL_BG);
     line_text(ide, x + 1U, end, text, row == 0U ? ACCENT : INK, row == 0U ? SELECT_BG : TOOL_BG);
+    if (ide->prompt == PROMPT_TEXT && row == 1U) {
+        uint32_t text_x, input_end, input_top, first;
+        prompt_input_view(ide, &text_x, &input_end, &input_top, &first);
+        for (uint32_t i = text_x; i < input_end; i++) ide->row.cells[i].attributes |= GUI_CELL_EDITABLE;
+        if (ide->input_cursor >= first && ide->input_cursor - first < input_end - text_x)
+            ide->row.cells[text_x + ide->input_cursor - first].attributes |= GUI_CELL_CARET;
+    }
 }
 
 static int render(Ide* ide) {
@@ -1695,6 +1835,11 @@ static int render(Ide* ide) {
             draw_explorer(ide, y);
             if (d != 0) {
                 draw_source(ide, d, d->top + y + 1U, start);
+                if (ide->prompt == PROMPT_NONE) {
+                    uint32_t gutter = ide->columns - ide->editor_x > 7U ? 7U : 0U;
+                    for (uint32_t x = ide->editor_x + gutter; x < ide->columns; x++)
+                        ide->row.cells[x].attributes |= GUI_CELL_EDITABLE;
+                }
                 if (start != NO_ANCHOR) {
                     uint32_t end = line_end(d, start);
                     start = end < d->length ? end + 1U : NO_ANCHOR;
@@ -1719,8 +1864,46 @@ static int render(Ide* ide) {
     return 1;
 }
 
-static void click(Ide* ide, uint32_t id) {
-    if (ide->prompt != PROMPT_NONE) return;
+static void click(Ide* ide, const GuiEvent* event) {
+    if (ide->prompt != PROMPT_NONE) {
+        if (ide->prompt == PROMPT_TEXT && event->id == EDITOR_CELLS_ID && ide->rows >= 4U) {
+            uint32_t col = (uint32_t)event->key_type & 0xFFFFU;
+            uint32_t row = (uint32_t)event->key_type >> 16;
+            uint32_t text_x, end, top, first;
+            prompt_input_view(ide, &text_x, &end, &top, &first);
+            if (row == top + 1U && col >= text_x && col < end)
+                ide->input_cursor = min(first + col - text_x, ide_length(ide->input));
+        }
+        return;
+    }
+    uint32_t id = event->id;
+    if (id == EDITOR_CELLS_ID) {
+        uint32_t col = (uint32_t)event->key_type & 0xFFFFU;
+        uint32_t row = (uint32_t)event->key_type >> 16;
+        Document* d = current(ide);
+        CompletionBox box;
+        if (completion_box(ide, d, &box) && col >= box.x && col < box.x + box.width
+            && row >= box.y && row < box.y + box.height) {
+            uint32_t choice = box.first + row - box.y;
+            if (choice < ide->choices_count) {
+                const char* text = ide->choices[choice].text;
+                (void)edit(ide, d, ide->prefix_start, ide->prefix_end, text, ide_length(text));
+            }
+            ide->completing = ide->indexing = 0;
+            return;
+        }
+        ide->indexing = ide->completing = 0;
+        if (d != 0 && row < ide->editor_rows && col >= ide->editor_x && col < ide->columns) {
+            uint32_t start = line_offset(d, d->top + row + 1U);
+            uint32_t gutter = ide->columns - ide->editor_x > 7U ? 7U : 0U;
+            uint32_t text_x = ide->editor_x + gutter;
+            d->cursor = start == NO_ANCHOR ? d->length : offset_in_line(d, start,
+                col < text_x ? 0U : d->left + col - text_x);
+            d->anchor = d->preferred = NO_ANCHOR;
+            ide->focus = EDITOR;
+        }
+        return;
+    }
     ide->indexing = ide->completing = 0;
     if ((id > NONE && id <= SHOW_PROBLEMS) || id == RUN || id == STOP) command(ide, (int)id);
     else if (id >= TAB_ID && id < TAB_ID + TABS && ide->tabs[id - TAB_ID].path[0] != '\0') {
@@ -1759,7 +1942,7 @@ void _start(void) {
             if (ide->file_dialog_active && (event.type == GUI_EVENT_KEY || event.type == GUI_EVENT_CLICK))
                 dialog_event(ide, &event);
             else if (event.type == GUI_EVENT_KEY) keyboard(ide, &event);
-            else if (event.type == GUI_EVENT_CLICK) click(ide, event.id);
+            else if (event.type == GUI_EVENT_CLICK) click(ide, &event);
             else if (event.type == GUI_EVENT_CLOSE) {
                 ide->indexing = ide->completing = 0;
                 ide->file_dialog_active = 0;

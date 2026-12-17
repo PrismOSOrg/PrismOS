@@ -9,7 +9,8 @@ int gui_cells_update(GuiCellGrid* grid, const GuiCellUpdate* update) {
         if (cell->codepoint > 0x10FFFFU
             || (cell->codepoint >= 0xD800U && cell->codepoint <= 0xDFFFU)
             || cell->foreground > 0xFFFFFFU || cell->background > 0xFFFFFFU
-            || (cell->attributes & ~(GUI_CELL_BOLD | GUI_CELL_UNDERLINE | GUI_CELL_INVERSE)) != 0U)
+            || (cell->attributes & ~(GUI_CELL_BOLD | GUI_CELL_UNDERLINE | GUI_CELL_INVERSE
+                | GUI_CELL_CARET | GUI_CELL_EDITABLE)) != 0U)
             return -1;
     }
     for (uint32_t i = 0U; i < update->count; i++)

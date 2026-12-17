@@ -3,9 +3,17 @@
 #include "apps/gui_desktop.c"
 
 static uint32_t sample_x, sample_y, sample_color;
+static uint8_t cursor_pixels[800U * 600U];
+static uint32_t cursor_pixel_count;
 static uint8_t icon_package[16384];
 static uint32_t icon_package_size;
 static char last_icon_path[GUI_PATH_MAX];
+static uint32_t test_time;
+
+uint32_t system_uptime_ms(void) { return test_time; }
+int process_kill(uint32_t pid) { (void)pid; return 0; }
+void bytecode_vm_gui_discard(uint32_t slot) { (void)slot; }
+void bytecode_vm_preview_discard(void) {}
 
 int vfs_read_file_segment(const char* path, uint32_t offset, char* out,
     uint32_t capacity, uint32_t* out_size, uint32_t* out_total_size) {
@@ -101,7 +109,13 @@ void console_set_rgb_clip(uint32_t x, uint32_t y, uint32_t width, uint32_t heigh
     (void)x; (void)y; (void)width; (void)height;
 }
 void console_reset_rgb_clip(void) {}
-void console_invert_pixel(uint32_t x, uint32_t y) { (void)x; (void)y; }
+void console_invert_pixel(uint32_t x, uint32_t y) {
+    assert(x < desktop.width && y < desktop.height && x < 800U && y < 600U);
+    uint8_t* pixel = &cursor_pixels[y * 800U + x];
+    *pixel ^= 1U;
+    if (*pixel) cursor_pixel_count++;
+    else cursor_pixel_count--;
+}
 void console_present_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
     (void)x; (void)y; (void)width; (void)height;
 }
@@ -121,6 +135,146 @@ static uint32_t color_at(GuiWindow* window, uint32_t x, uint32_t y) {
     sample_color = 0U;
     draw_window(window);
     return sample_color;
+}
+
+static void press_caption(GuiWindow* window, int kind) {
+    desktop.cursor_x = caption_button_x(window, kind) + 10U;
+    desktop.cursor_y = window->y + 10U;
+    mouse_press();
+    assert(desktop.capture_kind == kind && capture_hit());
+}
+
+static void press_taskbar(uint32_t index) {
+    uint32_t x, width;
+    assert(taskbar_tab_rect(index, &x, &width));
+    desktop.cursor_x = x + 5U;
+    desktop.cursor_y = 10U;
+    mouse_press();
+    assert(desktop.capture_kind == CAPTURE_TASKBAR_APP && release_taskbar());
+}
+
+static void test_window_management(void) {
+    static GuiVmWindow vm;
+    memset(&desktop, 0, sizeof(desktop));
+    desktop.width = 800U;
+    desktop.height = 600U;
+    desktop.window_count = 2U;
+    desktop.order[0] = desktop.taskbar_order[0] = 1U;
+    desktop.order[1] = desktop.taskbar_order[1] = 2U;
+    desktop.focus = 2U;
+    GuiWindow* first = &desktop.windows[0];
+    GuiWindow* second = &desktop.windows[1];
+    first->pid = 1U;
+    first->x = 40U; first->y = 60U;
+    first->width = WINDOW_WIDTH; first->height = WINDOW_HEIGHT;
+    second->pid = 2U;
+    second->x = 80U; second->y = 80U;
+    second->width = WINDOW_WIDTH; second->height = WINDOW_HEIGHT;
+
+    press_caption(second, CAPTURE_MINIMIZE);
+    desktop.cursor_x -= 50U;
+    assert(!capture_hit() && release_window_button() && !second->minimized);
+    press_caption(second, CAPTURE_MINIMIZE);
+    assert(release_window_button() && second->minimized && desktop.focus == first->pid);
+    assert(window_at(200U, 120U) == first);
+    press_taskbar(0U);
+    assert(first->minimized && desktop.focus == 0U && window_at(200U, 120U) == 0);
+    press_taskbar(1U);
+    assert(!second->minimized && desktop.focus == second->pid);
+    press_taskbar(1U);
+    assert(second->minimized && desktop.focus == 0U);
+    press_taskbar(0U);
+    assert(!first->minimized && desktop.focus == first->pid);
+    assert(desktop.taskbar_order[0] == 1U && desktop.taskbar_order[1] == 2U);
+
+    press_caption(first, CAPTURE_MAXIMIZE);
+    desktop.cursor_x -= 40U;
+    assert(release_window_button() && !first->maximized);
+    press_caption(first, CAPTURE_MAXIMIZE);
+    assert(release_window_button() && first->maximized);
+    assert(first->x == 0U && first->y == TASKBAR_HEIGHT && first->width == 800U
+        && first->height == 600U - TASKBAR_HEIGHT - STATUS_ROW_HEIGHT);
+    assert(first->head != first->tail && first->events[first->tail].type == GUI_EVENT_RESIZE);
+    desktop.width = 1024U; desktop.height = 768U;
+    fit_display_window(first);
+    assert(first->maximized && first->width == 1024U && first->height == 718U);
+    desktop.width = 550U; desktop.height = 450U;
+    fit_display_window(first);
+    assert(first->width == 550U && first->height == 400U);
+    assert((first->head + GUI_EVENT_QUEUE - first->tail) % GUI_EVENT_QUEUE == 1U);
+    toggle_maximize(first);
+    assert(!first->maximized && first->x == 14U && first->y == 34U
+        && first->width == WINDOW_WIDTH && first->height == WINDOW_HEIGHT);
+
+    desktop.width = 800U; desktop.height = 600U;
+    desktop.cursor_x = first->x + 30U; desktop.cursor_y = first->y + 10U;
+    test_time = 100U;
+    mouse_press();
+    assert(desktop.capture_kind == CAPTURE_DRAG);
+    release_title_drag(first);
+    test_time = 300U;
+    mouse_press();
+    release_title_drag(first);
+    assert(first->maximized);
+    desktop.cursor_x = 400U; desktop.cursor_y = TASKBAR_HEIGHT + 10U;
+    mouse_press();
+    assert(desktop.capture_kind == CAPTURE_DRAG);
+    desktop.cursor_x += 20U; desktop.cursor_y += 40U;
+    drag_window(first);
+    assert(!first->maximized && desktop.drag_moved && first->width == WINDOW_WIDTH
+        && desktop.cursor_x >= first->x && desktop.cursor_x < first->x + first->width);
+    desktop.dragging = 0;
+    desktop.capture_kind = CAPTURE_NONE;
+
+    focus_window(second->pid);
+    assert(!second->minimized);
+    GuiWindow* hidden = &desktop.windows[2];
+    hidden->pid = 3U;
+    hidden->minimized = 1;
+    hidden->width = WINDOW_WIDTH; hidden->height = WINDOW_HEIGHT;
+    desktop.order[2] = desktop.taskbar_order[2] = hidden->pid;
+    desktop.window_count = 3U;
+    focus_window(first->pid);
+    assert(close_window(first->pid) == 0 && desktop.focus == second->pid);
+    assert(hidden->minimized && desktop.window_count == 2U);
+
+    second->vm = &vm;
+    vm.ui.scene.count = 1U;
+    vm.ui.scene.components[0] = (GuiComponent){GUI_COMPONENT_INPUT, 1U, 12U, 12U, 500U, 28U, ""};
+    toggle_maximize(second);
+    assert(second->maximized && vm.ui.scene.components[0].width == 764U);
+    minimize_window(second);
+    assert(second->minimized && second->maximized && desktop.focus == 0U);
+    focus_window(second->pid);
+    assert(!second->minimized && second->maximized);
+    toggle_maximize(second);
+    assert(!second->maximized && vm.ui.scene.components[0].width == 500U);
+    assert(close_window(second->pid) == 0 && desktop.focus == 0U && hidden->minimized);
+}
+
+static void test_absolute_mouse(void) {
+    memset(&desktop, 0, sizeof(desktop));
+    desktop.width = 800U;
+    desktop.height = 600U;
+    MouseEvent event = {0, 0, 0U, 1U};
+    move_mouse_cursor(&event);
+    assert(desktop.cursor_x == 0U && desktop.cursor_y == 0U);
+    event.dx = 32768;
+    event.dy = 32768;
+    move_mouse_cursor(&event);
+    assert(desktop.cursor_x == 400U && desktop.cursor_y == 300U);
+    event.dx = 65535;
+    event.dy = 65535;
+    move_mouse_cursor(&event);
+    assert(desktop.cursor_x == 799U && desktop.cursor_y == 599U);
+    event = (MouseEvent){-10, -20, 0U, 0U};
+    move_mouse_cursor(&event);
+    assert(desktop.cursor_x == 789U && desktop.cursor_y == 579U);
+    desktop.width = 1920U;
+    desktop.height = 1080U;
+    event = (MouseEvent){65535, 32768, 0U, 1U};
+    move_mouse_cursor(&event);
+    assert(desktop.cursor_x == 1919U && desktop.cursor_y == 540U);
 }
 
 int main(void) {
@@ -203,6 +357,47 @@ int main(void) {
     button->id = 0U;
     assert(valid_scene(&window->scene, window));
     assert(component_at(window, x, y) == 0U);
+
+    *button = (GuiComponent){GUI_COMPONENT_INPUT, 7U, 10U, 10U, 80U, 28U, ""};
+    assert(text_cursor_at(x, y));
+    button->type = GUI_COMPONENT_BUTTON;
+    assert(!text_cursor_at(x, y));
+    *button = (GuiComponent){GUI_COMPONENT_CELLS, 8U, 10U, 10U, 80U, 32U, ""};
+    window->cells.cells[0][0] = (GuiCell){'X', 0xEEEEEEU, 0x111111U,
+        GUI_CELL_CARET | GUI_CELL_EDITABLE};
+    uint32_t cell_x = window->x + CLIENT_X + button->x;
+    uint32_t cell_y = window->y + CLIENT_Y + button->y;
+    assert(text_cursor_at(cell_x + 2U, cell_y + 2U));
+    assert(!text_cursor_at(cell_x + CELL_WIDTH + 2U, cell_y + 2U));
+    window->scene.components[1] = (GuiComponent){GUI_COMPONENT_BUTTON, 9U, 10U, 10U, 8U, 16U, ""};
+    window->scene.count = 2U;
+    assert(!text_cursor_at(cell_x + 2U, cell_y + 2U));
+    window->scene.count = 1U;
+    assert(color_at(window, cell_x, cell_y + 2U) == 0xFFFFFFU);
+    assert(color_at(window, cell_x + 3U, cell_y + 2U) == 0x111111U);
+    window->cells.cells[0][0].background = 0xF0F0F0U;
+    assert(color_at(window, cell_x, cell_y + 2U) == 0U);
+    window->cells.cells[0][0].background = 0x111111U;
+    invert_cursor(cell_x, cell_y, 0);
+    uint32_t arrow_pixels = cursor_pixel_count;
+    assert(arrow_pixels != 0U);
+    invert_cursor(cell_x, cell_y, 0);
+    assert(cursor_pixel_count == 0U);
+    invert_cursor(cell_x, cell_y, 1);
+    assert(cursor_pixel_count != 0U && cursor_pixel_count != arrow_pixels);
+    invert_cursor(cell_x, cell_y, 1);
+    assert(cursor_pixel_count == 0U);
+    invert_cursor(desktop.width - 1U, desktop.height - 1U, 1);
+    invert_cursor(desktop.width - 1U, desktop.height - 1U, 1);
+    assert(cursor_pixel_count == 0U);
+    desktop.cursor_x = cell_x + 2U * CELL_WIDTH + 2U;
+    desktop.cursor_y = cell_y + CELL_HEIGHT + 2U;
+    mouse_press();
+    assert(desktop.capture_kind == CAPTURE_COMPONENT);
+    GuiEvent cell_click = component_click(window, button, desktop.cursor_x, desktop.cursor_y);
+    assert(cell_click.type == GUI_EVENT_CLICK && cell_click.id == 8U);
+    assert((uint32_t)cell_click.key_type == (2U | (1U << 16)));
+    desktop.capture_kind = CAPTURE_NONE;
 
     desktop.cursor_x = window->x + window->width - 20U;
     desktop.cursor_y = window->y + 8U;
@@ -300,5 +495,7 @@ int main(void) {
     assert(desktop.capture_kind == CAPTURE_MENU_CONSOLE && capture_hit());
     assert(release_taskbar());
     assert(desktop.console_requested && !desktop.menu_open);
+    test_window_management();
+    test_absolute_mouse();
     return 0;
 }

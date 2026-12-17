@@ -8,9 +8,9 @@ PrismCC. No host compiler or separate toolkit is required.
 
 1. Open **PrismIDE** and choose **New → PrismOS GUI Application** (`Ctrl+N`,
    then `4`). Enter a short project name, for example `BADGE`.
-2. The starter contains `LAYOUT.H` for controls and `MAIN.C` for behavior.
-   Open either file in **Files**. Change a control's type, caption, or
-   order in `LAYOUT.H`; keep its ID in sync with the handler in `MAIN.C`.
+2. The starter contains `PRISMGUI.H` (the object-oriented library),
+   `LAYOUT.H` (the badge view and handler), and `MAIN.C` (startup).
+   Open a file in **Files** to change the controls, captions, or behavior.
 3. Press **Ctrl+Enter** and save changes when prompted. Run opens a
    separate live window from the current source. In the Name Badge
    example, type a name and click **Make badge** (or press Enter in the
@@ -25,7 +25,14 @@ system must have the GUI Application runtime in its kernel. Existing
 installations also need the updated IDE package to create and build the
 new project type; see the [PrismIDE guide](PRISMIDE.md).
 
-## Define the UI, then handle activations
+## Object-oriented library and direct API
+
+New projects use [PrismGUI](PRISMGUI.md), a reusable class and interface
+layer over the API below. The guide covers controls, event handlers, error
+handling, and existing projects. The underlying functions remain available
+for programs that prefer direct control.
+
+## Define the UI with the direct API
 
 For example, a window with a button and a label can use this `LAYOUT.H`:
 
@@ -56,9 +63,11 @@ int main() {
 
 The runtime stacks controls top to bottom in creation order. IDs are
 positive integers, unique within that window; they need not be sequential.
-The window is fixed-size in API v1. Labels, buttons, and single-line
-inputs are supported; there is no drag-and-drop designer, grid, or
-custom drawing API.
+The desktop provides minimize and maximize/restore buttons. Minimizing does
+not stop the app; the taskbar restores it. Maximizing widens the stacked
+controls, but API v1 does not expose window sizes or custom layouts. Labels,
+buttons, and single-line inputs are supported; there is no drag-and-drop
+designer, grid, or custom drawing API.
 
 ## GUI API v1
 
@@ -86,6 +95,51 @@ slices, with an instruction budget of 200,000 between activations. A
 The title-bar close button stops the app immediately, without invoking
 an app callback. Each open window has its own controls, activation
 queue, and VM state.
+
+Classes can organize a GUI's controls and behavior:
+
+```c
+interface IValue<T> {
+    T Current { get; }
+}
+
+class Value<T> : IValue<T> {
+    private T value;
+    public Value(T initial) { this.value = initial; }
+    public T Current { get { return this.value; } }
+}
+
+class BadgeView {
+    private IValue<string> caption;
+    public BadgeView(IValue<string> caption) { this.caption = caption; }
+
+    public void Build() {
+        gui_button(1, "Update");
+        gui_label(2, this.caption.Current);
+    }
+
+    public void Update() {
+        gui_set_text(2, "Button activated.");
+    }
+}
+
+int main() {
+    IValue<string> caption = new Value<string>("Ready");
+    BadgeView view = new BadgeView(caption);
+    view.Build();
+    while (1) {
+        int id = gui_wait();
+        if (id == 1) { view.Update(); }
+    }
+    return 0;
+}
+```
+
+Objects and static members remain live across `gui_wait()` activations and
+are isolated per window. See
+[PrismCC interfaces](../PRISMCC_COMPILER_FEATURES.md#interfaces) and
+[generic types](../PRISMCC_COMPILER_FEATURES.md#generic-classes-and-interfaces)
+for the supported language subset and limits.
 
 GUI apps can also use the [Application API](PRISMOS_APPLICATION_API.md)
 for time, yielding, and scoped persistent data. Data is available only

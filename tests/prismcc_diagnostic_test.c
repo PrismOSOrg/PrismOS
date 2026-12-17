@@ -16,7 +16,8 @@ static uint8_t package_header[PRISM_APP_HEADER_SIZE + BCVM_IMAGE_HEADER_SIZE];
 int vfs_read_file(const char* path, char* out, uint32_t capacity, uint32_t* size) {
     const char* name = strrchr(path, '/');
     const char* source = strcmp(name, "/MAIN.C") == 0 ? main_source :
-        strcmp(name, "/INC.H") == 0 || strcmp(name, "/" IDE_GUI_LAYOUT) == 0 ? include_source : 0;
+        strcmp(name, "/INC.H") == 0 || strcmp(name, "/" IDE_GUI_LAYOUT) == 0 ? include_source :
+        strcmp(name, "/" IDE_GUI_LIBRARY) == 0 ? ide_gui_library : 0;
     if (source == 0 || strlen(source) >= capacity) return -1;
     *size = (uint32_t)strlen(source);
     memcpy(out, source, *size + 1U);
@@ -32,7 +33,7 @@ int vfs_read_file_segment(const char* path, uint32_t offset, char* out, uint32_t
 }
 
 int vfs_normalize_path(const char* cwd, const char* input, char* out, uint32_t capacity) {
-    if (strcmp(input, IDE_GUI_LAYOUT) == 0)
+    if (strcmp(input, IDE_GUI_LAYOUT) == 0 || strcmp(input, IDE_GUI_LIBRARY) == 0)
         return snprintf(out, capacity, "%s%s%s", cwd, cwd[strlen(cwd) - 1U] == '/' ? "" : "/", input)
             < (int)capacity ? 0 : -1;
     if (strcmp(input, "INC.H") != 0 && strcmp(input, "/INC.H") != 0) return -1;

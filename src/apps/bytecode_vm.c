@@ -22,6 +22,9 @@
 #define BCVM_HEAP_STRING_BYTES 4096U
 #define BCVM_HEAP_ARRAY_MAX 64U
 #define BCVM_HEAP_ARRAY_CELLS 1024U
+#define BCVM_HEAP_OBJECT_MAX 128U
+#define BCVM_OBJECT_FIELDS_MAX 16U
+#define VM_HANDLE_GENERATION_MAX 0x3FFFFFU
 #define BCVM_FILE_PATH_MAX 128U
 #define BCVM_FILE_TEXT_MAX 2048U
 #define BCVM_FLOAT_SCALE 1000
@@ -33,16 +36,20 @@ typedef struct {
     uint16_t heap_string_offset[BCVM_HEAP_STRING_MAX];
     uint16_t heap_string_length[BCVM_HEAP_STRING_MAX];
     uint8_t heap_string_used[BCVM_HEAP_STRING_MAX];
+    uint32_t heap_string_generation[BCVM_HEAP_STRING_MAX];
     uint16_t heap_next_offset;
-    uint8_t heap_next_slot;
     int32_t heap_array_data[BCVM_HEAP_ARRAY_CELLS];
     uint16_t heap_array_offset[BCVM_HEAP_ARRAY_MAX];
     uint16_t heap_array_length[BCVM_HEAP_ARRAY_MAX];
     uint8_t heap_array_used[BCVM_HEAP_ARRAY_MAX];
     uint16_t heap_array_next_offset;
-    uint8_t heap_array_next_slot;
+    int32_t object_fields[BCVM_HEAP_OBJECT_MAX][BCVM_OBJECT_FIELDS_MAX];
+    uint32_t object_generation[BCVM_HEAP_OBJECT_MAX];
+    uint8_t object_class[BCVM_HEAP_OBJECT_MAX];
+    uint8_t object_field_count[BCVM_HEAP_OBJECT_MAX];
     int32_t stack[BCVM_STACK_MAX];
     int32_t locals[BCVM_CALL_DEPTH_MAX + 1U][BCVM_LOCALS_MAX];
+    int32_t statics[BCVM_STATIC_MAX];
     uint32_t call_return_pc[BCVM_CALL_DEPTH_MAX];
     char file_path_buffer[BCVM_FILE_PATH_MAX];
     char file_text_buffer[BCVM_FILE_TEXT_MAX + 1U];
@@ -73,20 +80,20 @@ static BytecodeVmContext* active_vm_context;
 #define vm_heap_string_length (active_vm_context->heap_string_length)
 #define vm_heap_string_used (active_vm_context->heap_string_used)
 #define vm_heap_next_offset (active_vm_context->heap_next_offset)
-#define vm_heap_next_slot (active_vm_context->heap_next_slot)
 #define vm_heap_array_data (active_vm_context->heap_array_data)
 #define vm_heap_array_offset (active_vm_context->heap_array_offset)
 #define vm_heap_array_length (active_vm_context->heap_array_length)
 #define vm_heap_array_used (active_vm_context->heap_array_used)
 #define vm_heap_array_next_offset (active_vm_context->heap_array_next_offset)
-#define vm_heap_array_next_slot (active_vm_context->heap_array_next_slot)
 #define vm_stack (active_vm_context->stack)
 #define vm_locals (active_vm_context->locals)
 #define vm_call_return_pc (active_vm_context->call_return_pc)
 #define vm_file_path_buffer (active_vm_context->file_path_buffer)
 #define vm_file_text_buffer (active_vm_context->file_text_buffer)
 
+#define VM_HANDLE_TAG_MASK 0xC0000000U
 #define VM_STRING_DESC_HEAP_MASK 0x80000000U
+#define VM_OBJECT_HANDLE_TAG 0xC0000000U
 
 static int vm_system_command_allowed(const char* command, uint16_t length) {
     uint16_t first_end = 0;
@@ -140,7 +147,7 @@ static int vm_system_command_allowed(const char* command, uint16_t length) {
 }
 
 static uint32_t vm_make_heap_string_descriptor(uint8_t slot) {
-    return VM_STRING_DESC_HEAP_MASK | (uint32_t)slot;
+    return VM_STRING_DESC_HEAP_MASK | (active_vm_context->heap_string_generation[slot] << 8) | slot;
 }
 
 static int vm_resolve_string_descriptor(uint32_t descriptor,
@@ -148,9 +155,10 @@ static int vm_resolve_string_descriptor(uint32_t descriptor,
     const bcvm_image_header_t* header,
     const char** out_ptr,
     uint16_t* out_length) {
-    if ((descriptor & VM_STRING_DESC_HEAP_MASK) != 0U) {
+    if ((descriptor & VM_HANDLE_TAG_MASK) == VM_STRING_DESC_HEAP_MASK) {
         uint8_t slot = (uint8_t)(descriptor & 0xFFU);
-        if (slot >= BCVM_HEAP_STRING_MAX || vm_heap_string_used[slot] == 0U) {
+        if (slot >= BCVM_HEAP_STRING_MAX || vm_heap_string_used[slot] == 0U
+            || descriptor != vm_make_heap_string_descriptor(slot)) {
             return -1;
         }
 
@@ -159,6 +167,7 @@ static int vm_resolve_string_descriptor(uint32_t descriptor,
         return 0;
     }
 
+    if ((descriptor & VM_STRING_DESC_HEAP_MASK) != 0U) return -1;
     {
         uint16_t offset = (uint16_t)((descriptor >> 16) & 0x7FFFU);
         uint16_t length = (uint16_t)(descriptor & 0xFFFFU);
@@ -173,25 +182,134 @@ static int vm_resolve_string_descriptor(uint32_t descriptor,
     return 0;
 }
 
+static int vm_object_slot(uint32_t handle) {
+    uint32_t slot = handle & 0xFFU;
+    BytecodeVmContext* vm = active_vm_context;
+    if ((handle & VM_HANDLE_TAG_MASK) != VM_OBJECT_HANDLE_TAG
+        || slot >= BCVM_HEAP_OBJECT_MAX || vm->object_class[slot] == 0U
+        || ((handle >> 8) & VM_HANDLE_GENERATION_MAX) != vm->object_generation[slot])
+        return -1;
+    return (int)slot;
+}
+
+/* Values are untagged: integers that look like handles conservatively retain them. */
+static void vm_mark_value(uint32_t value, uint8_t* objects, uint8_t* strings, uint8_t* arrays) {
+    BytecodeVmContext* vm = active_vm_context;
+    int slot = vm_object_slot(value);
+    if (slot >= 0) objects[slot] = 1U;
+    if ((value & VM_HANDLE_TAG_MASK) == VM_STRING_DESC_HEAP_MASK) {
+        uint32_t index = value & 0xFFU;
+        if (index < BCVM_HEAP_STRING_MAX && vm->heap_string_used[index]
+            && value == vm_make_heap_string_descriptor((uint8_t)index)) strings[index] = 1U;
+    }
+    if (value < BCVM_HEAP_ARRAY_MAX && vm->heap_array_used[value]) arrays[value] = 1U;
+}
+
+static void vm_collect(void) {
+    BytecodeVmContext* vm = active_vm_context;
+    uint8_t objects[BCVM_HEAP_OBJECT_MAX] = {0};
+    uint8_t scanned[BCVM_HEAP_OBJECT_MAX] = {0};
+    uint8_t strings[BCVM_HEAP_STRING_MAX] = {0};
+    uint8_t arrays[BCVM_HEAP_ARRAY_MAX] = {0};
+    uint8_t array_scanned[BCVM_HEAP_ARRAY_MAX] = {0};
+    uint8_t copied[BCVM_HEAP_ARRAY_MAX] = {0};
+    uint32_t offset;
+
+    for (uint32_t i = 0; i < vm->sp; i++)
+        vm_mark_value((uint32_t)vm->stack[i], objects, strings, arrays);
+    for (uint32_t frame = 0; frame <= vm->call_depth; frame++)
+        for (uint32_t i = 0; i < BCVM_LOCALS_MAX; i++)
+            vm_mark_value((uint32_t)vm->locals[frame][i], objects, strings, arrays);
+    for (uint32_t i = 0U; i < BCVM_STATIC_MAX; i++)
+        vm_mark_value((uint32_t)vm->statics[i], objects, strings, arrays);
+    for (;;) {
+        uint32_t i;
+        for (i = 0; i < BCVM_HEAP_OBJECT_MAX; i++)
+            if (objects[i] && !scanned[i]) break;
+        if (i != BCVM_HEAP_OBJECT_MAX) {
+            scanned[i] = 1U;
+            for (uint32_t j = 0; j < vm->object_field_count[i]; j++)
+                vm_mark_value((uint32_t)vm->object_fields[i][j], objects, strings, arrays);
+            continue;
+        }
+        for (i = 0; i < BCVM_HEAP_ARRAY_MAX; i++)
+            if (arrays[i] && !array_scanned[i]) break;
+        if (i == BCVM_HEAP_ARRAY_MAX) break;
+        array_scanned[i] = 1U;
+        for (uint32_t j = 0; j < vm->heap_array_length[i]; j++)
+            vm_mark_value((uint32_t)vm->heap_array_data[vm->heap_array_offset[i] + j],
+                objects, strings, arrays);
+    }
+
+    for (uint32_t i = 0; i < BCVM_HEAP_OBJECT_MAX; i++) {
+        if (vm->object_class[i] && !objects[i]) {
+            vm->object_class[i] = 0U;
+            if (vm->object_generation[i] < VM_HANDLE_GENERATION_MAX)
+                vm->object_generation[i]++;
+        }
+    }
+    for (uint32_t i = 0; i < BCVM_HEAP_STRING_MAX; i++) {
+        if (vm->heap_string_used[i] && !strings[i]) {
+            vm->heap_string_used[i] = 0U;
+            if (vm->heap_string_generation[i] < VM_HANDLE_GENERATION_MAX)
+                vm->heap_string_generation[i]++;
+        }
+    }
+    for (uint32_t i = 0; i < BCVM_HEAP_ARRAY_MAX; i++)
+        if (!arrays[i]) vm->heap_array_used[i] = 0U;
+
+    /* Compact in physical order so moving a block never overwrites another. */
+    offset = 0U;
+    for (;;) {
+        uint32_t slot = BCVM_HEAP_STRING_MAX;
+        for (uint32_t i = 0; i < BCVM_HEAP_STRING_MAX; i++)
+            if (vm->heap_string_used[i] && !copied[i]
+                && (slot == BCVM_HEAP_STRING_MAX
+                    || vm->heap_string_offset[i] < vm->heap_string_offset[slot])) slot = i;
+        if (slot == BCVM_HEAP_STRING_MAX) break;
+        copied[slot] = 1U;
+        for (uint32_t j = 0; j < vm->heap_string_length[slot]; j++)
+            vm->heap_string_data[offset + j] = vm->heap_string_data[vm->heap_string_offset[slot] + j];
+        vm->heap_string_offset[slot] = (uint16_t)offset;
+        offset += vm->heap_string_length[slot];
+    }
+    vm->heap_next_offset = (uint16_t)offset;
+    for (uint32_t i = 0; i < BCVM_HEAP_ARRAY_MAX; i++) copied[i] = 0U;
+    offset = 0U;
+    for (;;) {
+        uint32_t slot = BCVM_HEAP_ARRAY_MAX;
+        for (uint32_t i = 0; i < BCVM_HEAP_ARRAY_MAX; i++)
+            if (vm->heap_array_used[i] && !copied[i]
+                && (slot == BCVM_HEAP_ARRAY_MAX
+                    || vm->heap_array_offset[i] < vm->heap_array_offset[slot])) slot = i;
+        if (slot == BCVM_HEAP_ARRAY_MAX) break;
+        copied[slot] = 1U;
+        for (uint32_t j = 0; j < vm->heap_array_length[slot]; j++)
+            vm->heap_array_data[offset + j] = vm->heap_array_data[vm->heap_array_offset[slot] + j];
+        vm->heap_array_offset[slot] = (uint16_t)offset;
+        offset += vm->heap_array_length[slot];
+    }
+    vm->heap_array_next_offset = (uint16_t)offset;
+}
+
 static int vm_store_heap_string(const char* source, uint16_t length, uint32_t* out_descriptor) {
-    uint8_t slot;
+    uint32_t slot;
 
     if (length > BCVM_HEAP_STRING_BYTES) {
         return -1;
     }
 
-    if (vm_heap_next_offset + length > BCVM_HEAP_STRING_BYTES) {
-        vm_heap_next_offset = 0;
-        for (uint32_t i = 0; i < BCVM_HEAP_STRING_MAX; i++) {
-            vm_heap_string_used[i] = 0U;
-        }
+    for (slot = 0; slot < BCVM_HEAP_STRING_MAX; slot++)
+        if (!vm_heap_string_used[slot]
+            && active_vm_context->heap_string_generation[slot] < VM_HANDLE_GENERATION_MAX) break;
+    if (slot == BCVM_HEAP_STRING_MAX || vm_heap_next_offset + length > BCVM_HEAP_STRING_BYTES) {
+        vm_collect();
+        for (slot = 0; slot < BCVM_HEAP_STRING_MAX; slot++)
+            if (!vm_heap_string_used[slot]
+                && active_vm_context->heap_string_generation[slot] < VM_HANDLE_GENERATION_MAX) break;
+        if (slot == BCVM_HEAP_STRING_MAX || vm_heap_next_offset + length > BCVM_HEAP_STRING_BYTES)
+            return -1;
     }
-
-    if (vm_heap_next_slot >= BCVM_HEAP_STRING_MAX) {
-        vm_heap_next_slot = 0;
-    }
-
-    slot = vm_heap_next_slot++;
     vm_heap_string_offset[slot] = vm_heap_next_offset;
     vm_heap_string_length[slot] = length;
     vm_heap_string_used[slot] = 1U;
@@ -201,7 +319,7 @@ static int vm_store_heap_string(const char* source, uint16_t length, uint32_t* o
     }
 
     vm_heap_next_offset = (uint16_t)(vm_heap_next_offset + length);
-    *out_descriptor = vm_make_heap_string_descriptor(slot);
+    *out_descriptor = vm_make_heap_string_descriptor((uint8_t)slot);
     return 0;
 }
 
@@ -232,26 +350,40 @@ static int vm_copy_string_descriptor_to_buffer(uint32_t descriptor,
     return 0;
 }
 
+static int vm_create_object(uint8_t class_id, uint8_t field_count, uint32_t* out_handle) {
+    BytecodeVmContext* vm = active_vm_context;
+    uint32_t slot;
+    if (class_id == 0U || class_id > 32U || field_count > BCVM_OBJECT_FIELDS_MAX) return -1;
+    for (slot = 0; slot < BCVM_HEAP_OBJECT_MAX; slot++)
+        if (!vm->object_class[slot] && vm->object_generation[slot] < VM_HANDLE_GENERATION_MAX) break;
+    if (slot == BCVM_HEAP_OBJECT_MAX) {
+        vm_collect();
+        for (slot = 0; slot < BCVM_HEAP_OBJECT_MAX; slot++)
+            if (!vm->object_class[slot] && vm->object_generation[slot] < VM_HANDLE_GENERATION_MAX) break;
+        if (slot == BCVM_HEAP_OBJECT_MAX) return -1;
+    }
+    vm->object_class[slot] = class_id;
+    vm->object_field_count[slot] = field_count;
+    for (uint32_t i = 0; i < field_count; i++) vm->object_fields[slot][i] = 0;
+    *out_handle = VM_OBJECT_HANDLE_TAG | (vm->object_generation[slot] << 8) | slot;
+    return 0;
+}
+
 static int vm_create_array(uint16_t length, uint32_t* out_handle) {
-    uint8_t slot;
+    uint32_t slot;
 
     if (length == 0U || length > BCVM_HEAP_ARRAY_CELLS) {
         return -1;
     }
 
-    if ((uint32_t)vm_heap_array_next_offset + length > BCVM_HEAP_ARRAY_CELLS) {
-        vm_heap_array_next_offset = 0;
-        vm_heap_array_next_slot = 0;
-        for (uint32_t i = 0; i < BCVM_HEAP_ARRAY_MAX; i++) {
-            vm_heap_array_used[i] = 0U;
-        }
+    for (slot = 0; slot < BCVM_HEAP_ARRAY_MAX && vm_heap_array_used[slot]; slot++);
+    if (slot == BCVM_HEAP_ARRAY_MAX
+        || (uint32_t)vm_heap_array_next_offset + length > BCVM_HEAP_ARRAY_CELLS) {
+        vm_collect();
+        for (slot = 0; slot < BCVM_HEAP_ARRAY_MAX && vm_heap_array_used[slot]; slot++);
+        if (slot == BCVM_HEAP_ARRAY_MAX
+            || (uint32_t)vm_heap_array_next_offset + length > BCVM_HEAP_ARRAY_CELLS) return -1;
     }
-
-    if (vm_heap_array_next_slot >= BCVM_HEAP_ARRAY_MAX) {
-        vm_heap_array_next_slot = 0;
-    }
-
-    slot = vm_heap_array_next_slot++;
     vm_heap_array_offset[slot] = vm_heap_array_next_offset;
     vm_heap_array_length[slot] = length;
     vm_heap_array_used[slot] = 1U;
@@ -701,14 +833,19 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
         vm_input_length = 0U;
         vm_input_buffer[0] = '\0';
         vm_heap_next_offset = 0U;
-        vm_heap_next_slot = 0U;
         vm_heap_array_next_offset = 0U;
-        vm_heap_array_next_slot = 0U;
         for (uint32_t i = 0U; i < BCVM_HEAP_STRING_MAX; ++i) {
+            if (vm_heap_string_used[i] && context->heap_string_generation[i] < VM_HANDLE_GENERATION_MAX)
+                context->heap_string_generation[i]++;
             vm_heap_string_used[i] = 0U;
         }
         for (uint32_t i = 0U; i < BCVM_HEAP_ARRAY_MAX; ++i) {
             vm_heap_array_used[i] = 0U;
+        }
+        for (uint32_t i = 0U; i < BCVM_HEAP_OBJECT_MAX; ++i) {
+            if (context->object_class[i] && context->object_generation[i] < VM_HANDLE_GENERATION_MAX)
+                context->object_generation[i]++;
+            context->object_class[i] = 0U;
         }
         sp = 0U;
         call_depth = 0U;
@@ -737,6 +874,9 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
             for (uint32_t i = 0U; i < BCVM_CALL_DEPTH_MAX; ++i) {
                 init_returns[i] = 0U;
             }
+            for (uint32_t i = 0U; i < BCVM_STATIC_MAX; ++i) {
+                context->statics[i] = 0;
+            }
         }
         context->image = image;
         context->image_size = image_size;
@@ -763,6 +903,8 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
         if (!console && slice_steps++ == BCVM_PREVIEW_SLICE_STEPS) goto pause;
         uint8_t opcode = code[pc++];
         steps++;
+        context->sp = sp;
+        context->call_depth = call_depth;
 
         if (!fullscreen_enabled && steps >= BCVM_MAX_STEPS) {
             if (state != 0) *state = BCVM_PREVIEW_STEP_LIMIT;
@@ -911,6 +1053,24 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                 }
 
                 locals[call_depth][index] = stack[--sp];
+                break;
+            }
+            case BCVM_OP_STATIC_GET:
+            case BCVM_OP_STATIC_SET: {
+                uint16_t index;
+                if (pc + 2U > header.code_size
+                    || (opcode == BCVM_OP_STATIC_GET ? sp >= BCVM_STACK_MAX : sp == 0U)) {
+                    ERROR_LOG("BCVM static storage fault");
+                    return -1;
+                }
+                index = read_u16le(&code[pc]);
+                pc += 2U;
+                if (index >= BCVM_STATIC_MAX) {
+                    ERROR_LOG("BCVM invalid static storage slot");
+                    return -1;
+                }
+                if (opcode == BCVM_OP_STATIC_GET) stack[sp++] = context->statics[index];
+                else context->statics[index] = stack[--sp];
                 break;
             }
             case BCVM_OP_ADD:
@@ -1412,6 +1572,39 @@ static int bytecode_vm_run_context(const uint8_t* image, uint32_t image_size,
                 stack[sp++] = equal;
                 break;
             }
+            case BCVM_OP_OBJ_NEW: {
+                uint32_t handle;
+                if (pc + 2U > header.code_size || sp >= BCVM_STACK_MAX
+                    || vm_create_object(code[pc], code[pc + 1U], &handle) != 0) return -1;
+                pc += 2U;
+                stack[sp++] = (int32_t)handle;
+                break;
+            }
+            case BCVM_OP_OBJ_GET:
+            case BCVM_OP_OBJ_SET: {
+                uint32_t needed = opcode == BCVM_OP_OBJ_GET ? 1U : 2U;
+                if (pc >= header.code_size || sp < needed) return -1;
+                uint8_t index = code[pc++];
+                int slot = vm_object_slot((uint32_t)stack[sp - needed]);
+                if (slot < 0 || index >= context->object_field_count[slot]) return -1;
+                if (opcode == BCVM_OP_OBJ_GET)
+                    stack[sp - 1U] = context->object_fields[slot][index];
+                else {
+                    context->object_fields[slot][index] = stack[sp - 1U];
+                    sp -= 2U;
+                }
+                break;
+            }
+            case BCVM_OP_OBJ_CLASS: {
+                if (sp == 0U) return -1;
+                int slot = vm_object_slot((uint32_t)stack[sp - 1U]);
+                if (slot < 0) return -1;
+                stack[sp - 1U] = context->object_class[slot];
+                break;
+            }
+            case BCVM_OP_TRAP:
+                ERROR_LOG("BCVM explicit trap");
+                return -1;
             case BCVM_OP_ARR_NEW: {
                 uint16_t length;
                 uint32_t handle;

@@ -1,7 +1,7 @@
 CC=gcc
 LD=gcc
 
-CPPFLAGS=-Isrc
+CPPFLAGS=-Isrc -I$(BUILD)
 CFLAGS=-m32 -ffreestanding -O2 -Wall -Wextra -fno-stack-protector -fno-pic -fno-pie
 CXXFLAGS=-m32 -ffreestanding -O2 -Wall -Wextra -fno-stack-protector -fno-pic -fno-pie \
 	-fno-exceptions -fno-rtti -fno-use-cxa-atexit -fno-threadsafe-statics -fno-builtin
@@ -12,14 +12,12 @@ ISO_DIR=$(BUILD)/isodir
 DISK_MOUNT_POINT ?= $(BUILD)/disk-mnt
 
 HOST_OS := $(shell uname -s)
-MOUSE_QEMU_AXES_INVERTED ?= $(if $(filter Darwin,$(HOST_OS)),0,1)
-CPPFLAGS += -DMOUSE_QEMU_AXES_INVERTED=$(MOUSE_QEMU_AXES_INVERTED)
 QEMU ?= $(shell if command -v qemu-system-x86_64 >/dev/null 2>&1; then echo qemu-system-x86_64; else echo qemu-system-i386; fi)
 QEMU_DISK_IMAGE ?= $(BUILD)/disk.img
 QEMU_DISK_FORMAT ?= raw
 QEMU_AUDIO_BACKEND ?= none
 PIANO_DISK_IMAGE=$(BUILD)/piano-disk.img
-QEMU_FLAGS=-boot order=d -cdrom $(BUILD)/os.iso \
+QEMU_FLAGS=-machine vmport=on -boot order=d -cdrom $(BUILD)/os.iso \
 	-drive file=$(QEMU_DISK_IMAGE),format=$(QEMU_DISK_FORMAT),if=ide,index=0,media=disk \
 	-monitor none $(QEMU_DISPLAY_FLAGS)
 
@@ -45,17 +43,17 @@ mac-build-image:
 	docker build --platform linux/amd64 -f tools/Dockerfile.build -t $(MAC_BUILD_IMAGE) tools
 
 mac-build: mac-build-image
-	$(MAC_DOCKER_RUN) make MOUSE_QEMU_AXES_INVERTED=$(MOUSE_QEMU_AXES_INVERTED) os.iso
+	$(MAC_DOCKER_RUN) make os.iso
 
 mac-run-build: mac-build-image
-	$(MAC_DOCKER_RUN) make MOUSE_QEMU_AXES_INVERTED=$(MOUSE_QEMU_AXES_INVERTED) os.iso $(BUILD)/disk.vhdx
+	$(MAC_DOCKER_RUN) make os.iso $(BUILD)/disk.vhdx
 
 RUN_BUILD_TARGETS = check-disk-unmounted mac-run-build
 else
 all: os.iso
 RUN_BUILD_TARGETS = check-disk-unmounted os.iso $(BUILD)/disk.vhdx
 ifeq ($(HOST_OS),Linux)
-QEMU_DISPLAY_FLAGS ?= -display sdl,full-screen=on,show-cursor=off
+QEMU_DISPLAY_FLAGS ?= -display gtk,full-screen=on
 else
 QEMU_DISPLAY_FLAGS ?=
 endif
@@ -63,6 +61,9 @@ endif
 
 $(BUILD):
 	mkdir -p $(BUILD)
+
+$(BUILD)/prism_gui_source.inc: src/apps/prismcc_lib/PRISMGUI.H | $(BUILD)
+	python3 -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); pathlib.Path(sys.argv[2]).write_text("const char ide_gui_library[] =\n" + "\n".join(json.dumps(line) for line in p.read_text(encoding="ascii").splitlines(keepends=True)) + ";\n", encoding="ascii")' "$<" "$@"
 
 # -------------------------
 # Core objects
@@ -257,6 +258,7 @@ $(BUILD)/gui_desktop.o: src/platform/process.h
 $(BUILD)/gui_desktop.o $(BUILD)/bytecode_vm.o $(BUILD)/application_gui.o: src/apps/application_gui.h src/apps/gui_protocol.h
 $(BUILD)/gui_ide.o: src/apps/bytecode_preview.h
 $(BUILD)/ide_model.o $(BUILD)/gui_ide.o: src/apps/ide_model.h src/apps/gui_protocol.h
+$(BUILD)/ide_model.o: $(BUILD)/prism_gui_source.inc
 $(BUILD)/prismcc_runtime.o: src/apps/prismcc_runtime.h src/filesystem/vfs.h
 $(BUILD)/prismcc_runtime.o $(BUILD)/bytecode_vm.o $(BUILD)/user_driver_vm.o: src/apps/app_format.h
 $(BUILD)/prismcc_runtime.o $(BUILD)/bytecode_vm.o $(BUILD)/application_data.o $(BUILD)/application_gui.o $(BUILD)/ide_model.o $(BUILD)/gui_ide.o: src/apps/application_api.h
@@ -339,21 +341,35 @@ $(BUILD)/ttf_font_test: tests/ttf_font_test.c src/display/ttf_font.c src/display
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/ttf_font_test.c src/display/ttf_font.c -o $@
 
 HOST_CC ?= cc
-$(BUILD)/prismcc_diagnostic_test: tests/prismcc_diagnostic_test.c src/apps/prismcc_runtime.c src/apps/ide_model.c src/apps/prismcc_runtime.h src/apps/app_format.h src/apps/application_api.h src/apps/ide_model.h src/apps/gui_protocol.h | $(BUILD)
-	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc $(filter %.c,$^) -o $@
+$(BUILD)/prismcc_diagnostic_test: tests/prismcc_diagnostic_test.c src/apps/prismcc_runtime.c src/apps/ide_model.c src/apps/prismcc_runtime.h src/apps/app_format.h src/apps/application_api.h src/apps/ide_model.h src/apps/gui_protocol.h $(BUILD)/prism_gui_source.inc | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc -I$(BUILD) $(filter %.c,$^) -o $@
 
 test-prismcc-diagnostic: $(BUILD)/prismcc_diagnostic_test
 	$(BUILD)/prismcc_diagnostic_test
 
-.PHONY: test-ide test-fat32-replace test-bytecode-preview
+.PHONY: test-ide test-fat32-replace test-prismcc-oop test-bytecode-preview test-user-driver-validation test-user-driver-vm
+$(BUILD)/prismcc_oop_test: tests/prismcc_oop_test.c tests/bytecode_preview_test.c examples/classes_prismcc.c docs/PRISMGUI.md src/apps/prismcc_runtime.c src/apps/bytecode_vm.c src/apps/application_data.c src/apps/application_gui.c src/apps/ide_model.c src/apps/prismcc_runtime.h src/apps/bytecode_vm.h src/apps/bytecode_preview.h src/apps/app_format.h src/apps/application_gui.h src/apps/application_api.h src/apps/gui_protocol.h $(BUILD)/prism_gui_source.inc | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Isrc -I$(BUILD) $(filter-out tests/bytecode_preview_test.c examples/classes_prismcc.c,$(filter %.c,$^)) -Wl,--gc-sections -o $@
+
+test-prismcc-oop: $(BUILD)/prismcc_oop_test
+	$(BUILD)/prismcc_oop_test
+
 $(BUILD)/bytecode_preview_test: tests/bytecode_preview_test.c src/apps/bytecode_vm.c src/apps/application_data.c src/apps/application_gui.c src/apps/application_api.h src/apps/application_gui.h src/apps/gui_protocol.h src/apps/bytecode_vm.h src/apps/bytecode_preview.h src/apps/app_format.h | $(BUILD)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Isrc $(filter %.c,$^) -Wl,--gc-sections -o $@
 
 test-bytecode-preview: $(BUILD)/bytecode_preview_test
 	$(BUILD)/bytecode_preview_test
 
-$(BUILD)/ide_model_test: tests/ide_model_test.c src/apps/ide_model.c src/apps/ide_model.h src/apps/gui_protocol.h src/apps/application_api.h | $(BUILD)
-	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/ide_model_test.c src/apps/ide_model.c -o $@
+$(BUILD)/user_driver_vm_validation_test: tests/user_driver_vm_validation_test.c src/apps/prismcc_runtime.c src/apps/prismcc_runtime.h src/apps/user_driver_vm.c src/apps/user_driver_vm.h src/apps/app_format.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Isrc tests/user_driver_vm_validation_test.c src/apps/prismcc_runtime.c -Wl,--gc-sections -o $@
+
+test-user-driver-validation: $(BUILD)/user_driver_vm_validation_test
+	$(BUILD)/user_driver_vm_validation_test
+
+test-user-driver-vm: test-user-driver-validation
+
+$(BUILD)/ide_model_test: tests/ide_model_test.c src/apps/ide_model.c src/apps/ide_model.h src/apps/gui_protocol.h src/apps/application_api.h $(BUILD)/prism_gui_source.inc | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc -I$(BUILD) tests/ide_model_test.c src/apps/ide_model.c -o $@
 
 test-ide: $(BUILD)/ide_model_test
 	$(BUILD)/ide_model_test
@@ -403,8 +419,8 @@ $(BUILD)/gui_bitmap_test: tests/gui_bitmap_test.c src/apps/gui_bitmap.c src/apps
 test-gui-bitmap: $(BUILD)/gui_bitmap_test
 	$(BUILD)/gui_bitmap_test
 
-$(BUILD)/gui_desktop_buttons_test: tests/gui_desktop_buttons_test.c src/apps/gui_desktop.c src/apps/gui_protocol.h src/apps/gui_icon.c src/apps/bmp.c | $(BUILD)
-	$(HOST_CC) $(if $(filter Darwin,$(HOST_OS)),-arch x86_64) -std=c11 -O2 -Wall -Wextra -fno-builtin -ffunction-sections -fdata-sections -Isrc tests/gui_desktop_buttons_test.c src/apps/gui_icon.c src/apps/bmp.c -Xlinker $(if $(filter Darwin,$(HOST_OS)),-dead_strip,--gc-sections) -o $@
+$(BUILD)/gui_desktop_buttons_test: tests/gui_desktop_buttons_test.c src/apps/gui_desktop.c src/apps/gui_protocol.h src/apps/gui_icon.c src/apps/bmp.c src/apps/application_gui.c | $(BUILD)
+	$(HOST_CC) $(if $(filter Darwin,$(HOST_OS)),-arch x86_64) -std=c11 -O2 -Wall -Wextra -fno-builtin -ffunction-sections -fdata-sections -Isrc tests/gui_desktop_buttons_test.c src/apps/gui_icon.c src/apps/bmp.c src/apps/application_gui.c -Xlinker $(if $(filter Darwin,$(HOST_OS)),-dead_strip,--gc-sections) -o $@
 
 test-gui-desktop-buttons: $(BUILD)/gui_desktop_buttons_test
 	$(BUILD)/gui_desktop_buttons_test
@@ -421,8 +437,8 @@ $(BUILD)/gui_file_dialog_test: tests/gui_file_dialog_test.c src/apps/gui_user/fi
 test-gui-file-dialog: $(BUILD)/gui_file_dialog_test
 	$(BUILD)/gui_file_dialog_test
 
-$(BUILD)/gui_ide_save_as_test: tests/gui_ide_save_as_test.c src/apps/gui_user/ide.c src/apps/ide_model.c src/apps/gui_user/file_dialog.h | $(BUILD)
-	$(HOST_CC) $(if $(filter Darwin,$(HOST_OS)),-arch x86_64) -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Isrc tests/gui_ide_save_as_test.c src/apps/ide_model.c -Xlinker $(if $(filter Darwin,$(HOST_OS)),-dead_strip,--gc-sections) -o $@
+$(BUILD)/gui_ide_save_as_test: tests/gui_ide_save_as_test.c src/apps/gui_user/ide.c src/apps/ide_model.c src/apps/gui_user/file_dialog.c src/apps/gui_user/file_dialog.h $(BUILD)/prism_gui_source.inc | $(BUILD)
+	$(HOST_CC) $(if $(filter Darwin,$(HOST_OS)),-arch x86_64) -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Isrc -I$(BUILD) tests/gui_ide_save_as_test.c src/apps/ide_model.c src/apps/gui_user/file_dialog.c -Xlinker $(if $(filter Darwin,$(HOST_OS)),-dead_strip,--gc-sections) -o $@
 
 test-gui-ide-save-as: $(BUILD)/gui_ide_save_as_test
 	$(BUILD)/gui_ide_save_as_test

@@ -83,6 +83,25 @@ static void lexical_tokens(void) {
         i += length;
     }
     assert(i == sizeof(text) - 1U);
+    const char* oop[] = {"interface", "where", "public", "private", "protected", "virtual",
+        "override", "abstract", "static", "new", "this", "base", "null", "get", "set"};
+    for (uint32_t j = 0U; j < sizeof(oop) / sizeof(oop[0]); j++) {
+        int kind;
+        uint32_t length = ide_token(oop[j], strlen(oop[j]), &kind);
+        assert(length == strlen(oop[j]) && kind == IDE_KEYWORD);
+    }
+    const char* builtins[] = {"string_len", "input_eq", "driver_dma_alloc_below",
+        "app_data_save", "gui_set_text"};
+    for (uint32_t j = 0U; j < sizeof(builtins) / sizeof(builtins[0]); j++) {
+        int kind;
+        assert(ide_token(builtins[j], strlen(builtins[j]), &kind) == strlen(builtins[j]));
+        assert(kind == IDE_BUILTIN);
+    }
+    int kind;
+    assert(ide_token("#include \"PRISMGUI.H\"", 21U, &kind) == 8U && kind == IDE_DIRECTIVE);
+    assert(ide_token("// class GuiWindow", 18U, &kind) == 18U && kind == IDE_COMMENT);
+    assert(ide_token("\"interface\"", 11U, &kind) == 11U && kind == IDE_STRING);
+    assert(ide_token("gui_set_text_extra", 18U, &kind) == 18U && kind == IDE_IDENTIFIER);
 }
 
 int main(void) {

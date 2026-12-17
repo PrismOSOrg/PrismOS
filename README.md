@@ -15,7 +15,7 @@ the previously installed File Manager.
 Install the build dependencies (example for Debian/Ubuntu):
 
 ```shell
-sudo apt-get install build-essential nasm gcc-multilib xorriso qemu-system-x86 qemu-utils grub-common grub-pc-bin mtools dosfstools util-linux
+sudo apt-get install build-essential nasm gcc-multilib xorriso qemu-system-x86 qemu-system-gui qemu-utils grub-common grub-pc-bin mtools dosfstools util-linux
 ```
 
 Build and run:
@@ -52,10 +52,15 @@ Notes:
 - `make run` launches QEMU with the generated VHDX disk, an e1000 user-mode network, and live COM1 output in the terminal; it does not save a log file.
 - `make run-serial-log` launches the same setup with COM1 output in `build/serial.log`.
 
-On Linux, `make run` uses QEMU's SDL display in fullscreen mode and hides the host
-cursor while the guest has captured the relative PS/2 mouse. Press `Ctrl+Alt+F`
-to leave fullscreen and release the mouse. Override the defaults with
-`QEMU_DISPLAY_FLAGS=...` when launching QEMU.
+QEMU runs enable the VMPort absolute mouse with the default standard VGA device,
+so the guest pointer follows the host position instead of relying on relative
+motion. On Linux, `make run` uses QEMU's GTK display in fullscreen mode; press
+`Ctrl+Alt+F` to leave fullscreen and `Ctrl+Alt+G` to toggle input capture.
+GTK fullscreen stretches the guest display to fill the host screen. QEMU's SDL
+display can misalign the pointer when the display is scaled. Override the
+display defaults with `QEMU_DISPLAY_FLAGS=...`. Other virtual machines and
+physical hardware use the relative PS/2 mouse. QEMU also falls back to PS/2 if
+VMPort is disabled or a different graphics device is used.
 
 ### macOS
 
@@ -69,9 +74,6 @@ the build may be slower there. To select a specific host QEMU executable, run
 QEMU starts fullscreen on macOS and scales the guest display to fit the screen
 with interpolation enabled (QEMU 9.0 or newer). Override this with
 `make run QEMU_DISPLAY_FLAGS=` to use a window instead.
-QEMU mouse-axis correction is enabled for Linux and Windows builds and disabled
-for macOS builds. Override it with `MOUSE_QEMU_AXES_INVERTED=1` or `=0` when
-building if your setup needs different behavior.
 The first build needs Docker network access to Docker Hub and Debian's package
 repositories. If Docker reports a DNS or proxy error, configure Docker Desktop's
 network settings and verify Docker Hub access with
@@ -233,8 +235,13 @@ summary.
 PrismOS starts on the desktop, which lists the files and folders in `/DESKTOP`
 in a grid, with Prev/Next controls when they do not fit on one page. Click a GUI
 `.APP` to launch it, drag windows by their title bars, and click the close
-button to terminate an application. The top taskbar shows open applications;
-click one to bring its window to the front. Click **P** for the menu to return
+button to terminate an application. Minimize hides a window without stopping
+its app; maximize fills the desktop work area and the same button restores its
+previous size. Double-click the title bar to maximize or restore, or drag a
+maximized title bar to restore it. The top taskbar shows all open applications;
+click a minimized or inactive window to show it, or click the active window to
+minimize it. Some fixed-layout applications do not rearrange their controls
+when maximized. Click **P** for the menu to return
 to the shell (this closes desktop applications), restart, or shut down. Run
 `desktop` in the shell to reopen the desktop. Escape does not exit the desktop. Other files and
 folders can be browsed with File Manager, rather than opened directly from the
@@ -431,20 +438,26 @@ Copy the generated app to PrismOS disk content (8.3 FAT name recommended), then 
 
 PrismCC also accepts script-style top-level statements; they are compiled into
 an implicit `main` function and must appear before explicit function
-definitions. Data-only classes use the same fixed-field model as structs:
+definitions. The **in-OS** compiler also supports managed classes, interfaces,
+generic classes/interfaces, constructors, access modifiers, single inheritance
+and virtual/abstract methods, properties and static members:
 
-```text
-class Point {
-    int x;
-    int y;
+```c
+class Counter {
+    public int Value { get; private set; }
+    public Counter(int initial) { this.Value = initial; }
+    public int Next() { this.Value = this.Value + 1; return this.Value; }
 }
 
 int main() {
-    class Point point;
-    print_int(point.x);
+    Counter counter = new Counter(3);
+    print_int(counter.Next());
     return 0;
 }
 ```
+
+New PrismIDE GUI projects include [PrismGUI](docs/PRISMGUI.md), an
+object-oriented control and event-handler library over the GUI Application API.
 
 The `system("command arguments");` statement runs a restricted built-in
 command and prints its normal PrismOS output in the guest. Only `help`, `drive`,
@@ -454,11 +467,11 @@ pipes, redirects, substitutions, and command chaining are rejected. It returns
 for guest diagnostics, not arbitrary host shell execution.
 
 The class example is available at
-[examples/classes_prismcc.c](examples/classes_prismcc.c). The helper
-`python3 tools/build_prismcc_classes.py` builds the standalone host compiler
-and attempts to compile it. The standalone compiler still supports only the
-older app subset, so class sources must currently be compiled inside PrismOS
-with the in-OS `cc` command.
+[examples/classes_prismcc.c](examples/classes_prismcc.c). Compile class sources
+inside PrismOS with `cc`, or build and preview them in PrismIDE. The standalone
+host compiler remains limited to the older app subset. See
+[PrismCC compiler features](PRISMCC_COMPILER_FEATURES.md#classes) for class
+semantics and limitations.
 
 The compiler emits Prism app containers with a BCVM bytecode payload, and PrismOS runs them through the in-kernel bytecode VM.
 

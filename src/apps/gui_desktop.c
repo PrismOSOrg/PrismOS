@@ -54,6 +54,9 @@
 #define TASKBAR_LAUNCHER_WIDTH 44U
 #define TASKBAR_MENU_WIDTH 168U
 #define TASKBAR_MENU_ITEM_HEIGHT 24U
+#define CAPTION_BUTTON_WIDTH 21U
+#define CAPTION_BUTTON_HEIGHT 20U
+#define TITLE_CLICK_MS 500U
 
 extern const uint8_t _binary_assets_fonts_Roboto_Regular_ttf_start[];
 extern const uint8_t _binary_assets_fonts_Roboto_Regular_ttf_end[];
@@ -73,6 +76,7 @@ typedef struct {
 
 typedef struct {
     uint32_t pid, x, y, width, height;
+    uint32_t restore_x, restore_y, restore_width, restore_height;
     char id[GUI_APP_ID_MAX], name[GUI_APP_NAME_MAX];
     char argument[GUI_PATH_MAX];
     GuiScene scene;
@@ -82,7 +86,7 @@ typedef struct {
     DesktopItem taskbar_icon;
     DesktopItem file_icons[GUI_FILES_PER_PAGE];
     uint32_t head, tail;
-    int closing, resizable, is_ide, close_events;
+    int closing, resizable, is_ide, close_events, minimized, maximized;
     GuiVmWindow* vm;
 } GuiWindow;
 
@@ -95,9 +99,10 @@ typedef struct {
     char status[GUI_TEXT_MAX];
     uint8_t buttons;
     uint32_t capture_pid, capture_id, capture_app;
-    int capture_kind, dragging;
+    uint32_t drag_start_x, drag_start_y, title_click_pid, title_click_time, title_click_x, title_click_y;
+    int capture_kind, dragging, drag_moved;
     int32_t drag_x, drag_y;
-    int dirty, font_failed;
+    int dirty, font_failed, cursor_text;
     uint32_t background, theme, display_available;
     uint32_t pending_width, pending_height, pending_pid;
     uint32_t item_count, item_total, item_offset, page_size, columns;
@@ -107,7 +112,8 @@ typedef struct {
 
 enum { CAPTURE_NONE, CAPTURE_ICON, CAPTURE_CLOSE, CAPTURE_COMPONENT, CAPTURE_DRAG, CAPTURE_RESIZE,
     CAPTURE_PREV, CAPTURE_NEXT, CAPTURE_TASKBAR_APP, CAPTURE_LAUNCHER,
-    CAPTURE_MENU_CONSOLE, CAPTURE_MENU_RESTART, CAPTURE_MENU_SHUTDOWN };
+    CAPTURE_MENU_CONSOLE, CAPTURE_MENU_RESTART, CAPTURE_MENU_SHUTDOWN,
+    CAPTURE_MINIMIZE, CAPTURE_MAXIMIZE };
 static Desktop desktop;
 static GuiVmWindow gui_vms[GUI_WINDOW_MAX];
 static uint32_t next_gui_pid = PROCESS_PID_LIMIT;
@@ -215,9 +221,13 @@ static void notify_tasks(void) {
 }
 
 static void focus_window(uint32_t pid) {
+    GuiWindow* window = find_window(pid);
+    if (window == 0) return;
     for (uint32_t i = 0U; i < desktop.window_count; i++) {
         if (desktop.order[i] == pid) {
-            if (i + 1U == desktop.window_count && desktop.focus == pid) return;
+            int was_minimized = window->minimized;
+            window->minimized = 0;
+            if (i + 1U == desktop.window_count && desktop.focus == pid && !was_minimized) return;
             for (uint32_t j = i + 1U; j < desktop.window_count; j++) desktop.order[j - 1U] = desktop.order[j];
             desktop.order[desktop.window_count - 1U] = pid;
             desktop.focus = pid;
@@ -225,6 +235,81 @@ static void focus_window(uint32_t pid) {
             return;
         }
     }
+}
+
+static uint32_t top_visible_window(void) {
+    for (uint32_t i = desktop.window_count; i > 0U; i--) {
+        GuiWindow* window = find_window(desktop.order[i - 1U]);
+        if (window != 0 && !window->minimized) return window->pid;
+    }
+    return 0U;
+}
+
+static void minimize_window(GuiWindow* window) {
+    if (window->minimized) return;
+    window->minimized = 1;
+    if (desktop.focus == window->pid) desktop.focus = top_visible_window();
+    desktop.title_click_pid = 0U;
+    desktop.dirty = 1;
+}
+
+static void resize_vm_controls(GuiWindow* window) {
+    if (window->vm == 0) return;
+    uint32_t client_width = window->width - (WINDOW_WIDTH - CLIENT_WIDTH);
+    uint32_t width = client_width > 24U ? client_width - 24U : 1U;
+    if (width > UINT16_MAX) width = UINT16_MAX;
+    for (uint32_t i = 0U; i < window->vm->ui.scene.count; i++)
+        window->vm->ui.scene.components[i].width = (uint16_t)width;
+}
+
+static void set_window_geometry(GuiWindow* window, uint32_t x, uint32_t y,
+    uint32_t width, uint32_t height) {
+    int resized = window->width != width || window->height != height;
+    if (window->x == x && window->y == y && !resized) return;
+    window->x = x;
+    window->y = y;
+    window->width = width;
+    window->height = height;
+    if (resized) {
+        if (window->vm != 0) resize_vm_controls(window);
+        else (void)send_event(window, (GuiEvent){GUI_EVENT_RESIZE, 0U, 0, 0, 0U});
+    }
+    desktop.dirty = 1;
+}
+
+static void fit_window_geometry(GuiWindow* window, uint32_t x, uint32_t y,
+    uint32_t width, uint32_t height) {
+    uint32_t bottom = desktop.height > STATUS_ROW_HEIGHT ? desktop.height - STATUS_ROW_HEIGHT : desktop.height;
+    uint32_t top = bottom > TASKBAR_HEIGHT ? TASKBAR_HEIGHT : 0U;
+    uint32_t available_height = bottom - top;
+    if (width > desktop.width) width = desktop.width;
+    if (height > available_height) height = available_height;
+    if (x > desktop.width - width) x = desktop.width - width;
+    if (y < top) y = top;
+    if (y > bottom - height) y = bottom - height;
+    set_window_geometry(window, x, y, width, height);
+}
+
+static void maximize_window(GuiWindow* window) {
+    uint32_t bottom = desktop.height > STATUS_ROW_HEIGHT ? desktop.height - STATUS_ROW_HEIGHT : desktop.height;
+    uint32_t top = bottom > TASKBAR_HEIGHT ? TASKBAR_HEIGHT : 0U;
+    set_window_geometry(window, 0U, top, desktop.width, bottom - top);
+}
+
+static void toggle_maximize(GuiWindow* window) {
+    if (!window->maximized) {
+        window->restore_x = window->x;
+        window->restore_y = window->y;
+        window->restore_width = window->width;
+        window->restore_height = window->height;
+        window->maximized = 1;
+        maximize_window(window);
+    } else {
+        window->maximized = 0;
+        fit_window_geometry(window, window->restore_x, window->restore_y,
+            window->restore_width, window->restore_height);
+    }
+    desktop.dirty = 1;
 }
 
 static uint32_t free_window_slot(void) {
@@ -379,7 +464,8 @@ static int close_window(uint32_t pid) {
         }
     }
     memset(window, 0, sizeof(*window));
-    if (desktop.focus == pid) desktop.focus = desktop.window_count ? desktop.order[desktop.window_count - 1U] : 0U;
+    if (desktop.focus == pid) desktop.focus = top_visible_window();
+    if (desktop.title_click_pid == pid) desktop.title_click_pid = 0U;
     if (desktop.capture_pid == pid) {
         desktop.capture_kind = CAPTURE_NONE;
         desktop.dragging = 0;
@@ -679,6 +765,7 @@ static void tick_gui_windows(void) {
                     : vm->ui.exit_code == 0 ? "GUI Application exited." : "GUI Application returned an error.");
             if (close_window(window->pid) != 0) ERROR_LOG("desktop could not close finished GUI Application");
         } else if (vm->ui.dirty) {
+            resize_vm_controls(window);
             if (vm->ui.title[0] != '\0') copy_text(window->name, vm->ui.title, sizeof(window->name));
             vm->ui.dirty = 0U;
             desktop.dirty = 1;
@@ -1057,6 +1144,34 @@ static void draw_icon(uint32_t index) {
     console_reset_rgb_clip();
 }
 
+static uint32_t caption_button_x(const GuiWindow* window, int kind) {
+    uint32_t offset = kind == CAPTURE_CLOSE ? 26U : kind == CAPTURE_MAXIMIZE ? 50U : 74U;
+    return window->x + window->width - offset;
+}
+
+static void draw_caption_button(const GuiWindow* window, int kind, int pressed) {
+    uint32_t x = caption_button_x(window, kind), y = window->y + 3U;
+    uint32_t color = kind == CAPTURE_CLOSE ? (pressed ? 0x70383AU : 0x9B4D50U)
+        : pressed ? COMPONENT_PRESSED : WINDOW_HEADER;
+    console_fill_rgb_round_rect(x, y, CAPTION_BUTTON_WIDTH, CAPTION_BUTTON_HEIGHT, 4U, color);
+    if (kind == CAPTURE_CLOSE) {
+        draw_text("X", x + 5U, y, 16U, DESKTOP_TEXT);
+    } else if (kind == CAPTURE_MINIMIZE) {
+        console_fill_rgb_rect(x + 6U, y + 13U, 9U, 1U, DESKTOP_TEXT);
+    } else {
+        if (window->maximized) {
+            console_fill_rgb_rect(x + 9U, y + 5U, 7U, 1U, DESKTOP_TEXT);
+            console_fill_rgb_rect(x + 15U, y + 5U, 1U, 7U, DESKTOP_TEXT);
+        }
+        uint32_t left = x + (window->maximized ? 5U : 6U);
+        uint32_t top = y + (window->maximized ? 8U : 6U);
+        console_fill_rgb_rect(left, top, 9U, 1U, DESKTOP_TEXT);
+        console_fill_rgb_rect(left, top + 7U, 9U, 1U, DESKTOP_TEXT);
+        console_fill_rgb_rect(left, top, 1U, 8U, DESKTOP_TEXT);
+        console_fill_rgb_rect(left + 8U, top, 1U, 8U, DESKTOP_TEXT);
+    }
+}
+
 static void draw_window(const GuiWindow* window) {
     uint32_t x = window->x, y = window->y;
     int captured = desktop.capture_pid == window->pid && capture_hit();
@@ -1065,10 +1180,14 @@ static void draw_window(const GuiWindow* window) {
     console_fill_rgb_round_rect(x, y, window->width, window->height, 6U, WINDOW_BORDER);
     console_fill_rgb_round_rect(x + 1U, y + 1U, window->width - 2U, window->height - 2U, 5U, WINDOW_BACKGROUND);
     console_fill_rgb_round_rect_custom(x + 1U, y + 1U, window->width - 2U, 25U, 5U, WINDOW_HEADER, true, true, false, false);
-    draw_text(window->name, x + 10U, y + 4U, 16U, DESKTOP_TEXT);
-    console_fill_rgb_round_rect(x + window->width - 26U, y + 3U, 21U, 20U, 4U,
-        captured && desktop.capture_kind == CAPTURE_CLOSE ? 0x70383AU : 0x9B4D50U);
-    draw_text("X", x + window->width - 21U, y + 3U, 16U, DESKTOP_TEXT);
+    if (window->width > 90U) {
+        console_set_rgb_clip(x + 10U, y + 1U, window->width - 90U, 24U);
+        draw_text(window->name, x + 10U, y + 4U, 16U, DESKTOP_TEXT);
+        console_reset_rgb_clip();
+    }
+    draw_caption_button(window, CAPTURE_MINIMIZE, captured && desktop.capture_kind == CAPTURE_MINIMIZE);
+    draw_caption_button(window, CAPTURE_MAXIMIZE, captured && desktop.capture_kind == CAPTURE_MAXIMIZE);
+    draw_caption_button(window, CAPTURE_CLOSE, captured && desktop.capture_kind == CAPTURE_CLOSE);
     const GuiScene* scene = window->vm != 0 ? &window->vm->ui.scene : &window->scene;
     for (uint32_t i = 0U; i < scene->count; i++) {
         const GuiComponent* component = &scene->components[i];
@@ -1098,6 +1217,12 @@ static void draw_window(const GuiWindow* window) {
                         draw_terminal_glyph(cell->codepoint, px, py, foreground, cell->attributes);
                     if (cell->attributes & GUI_CELL_UNDERLINE)
                         console_fill_rgb_rect(px, py + CELL_HEIGHT - 2U, CELL_WIDTH, 1U, foreground);
+                    if (cell->attributes & GUI_CELL_CARET) {
+                        uint32_t brightness = ((cell_background >> 16) & 0xFFU) * 299U
+                            + ((cell_background >> 8) & 0xFFU) * 587U + (cell_background & 0xFFU) * 114U;
+                        console_fill_rgb_rect(px, py + 1U, 2U, CELL_HEIGHT - 2U,
+                            brightness >= 160000U ? 0U : 0xFFFFFFU);
+                    }
                 }
             }
             console_reset_rgb_clip();
@@ -1230,17 +1355,34 @@ static void draw_window(const GuiWindow* window) {
         draw_text(component->text, cx + 4U, cy + 3U, 16U, DESKTOP_TEXT);
         console_reset_rgb_clip();
     }
-    if (window->resizable)
+    if (window->resizable && !window->maximized)
         console_fill_rgb_rect(x + window->width - 10U, y + window->height - 5U, 6U, 2U, WINDOW_BORDER);
 }
 
-static void invert_cursor(uint32_t x, uint32_t y) {
-    static const uint16_t shape[] = {
+static int text_cursor_at(uint32_t x, uint32_t y);
+
+static void cursor_origin(uint32_t* x, uint32_t* y, int text) {
+    if (text) {
+        *x = *x >= 3U ? *x - 3U : 0U;
+        *y = *y >= 7U ? *y - 7U : 0U;
+    }
+}
+
+static void invert_cursor(uint32_t x, uint32_t y, int text) {
+    static const uint16_t arrow[] = {
         0x8000U, 0xC000U, 0xE000U, 0xF000U, 0xF800U, 0xFC00U,
         0xFE00U, 0xFF00U, 0xFF80U, 0xFC00U, 0xDC00U, 0x8E00U,
         0x0E00U, 0x0700U, 0x0700U
     };
-    for (uint32_t row = 0U; row < sizeof(shape) / sizeof(shape[0]) && row < desktop.height - y; row++) {
+    static const uint16_t ibeam[] = {
+        0x7C00U, 0x1000U, 0x1000U, 0x1000U, 0x1000U, 0x1000U,
+        0x1000U, 0x1000U, 0x1000U, 0x1000U, 0x1000U, 0x1000U,
+        0x1000U, 0x1000U, 0x7C00U
+    };
+    const uint16_t* shape = text ? ibeam : arrow;
+    cursor_origin(&x, &y, text);
+    if (x >= desktop.width || y >= desktop.height) return;
+    for (uint32_t row = 0U; row < 15U && row < desktop.height - y; row++) {
         for (uint32_t col = 0U; col < 9U && col < desktop.width - x; col++) {
             if (shape[row] & (0x8000U >> col)) console_invert_pixel(x + col, y + row);
         }
@@ -1278,7 +1420,7 @@ static void draw_desktop(void) {
     for (uint32_t i = 0U; i < desktop.item_count; i++) draw_icon(i);
     for (uint32_t i = 0U; i < desktop.window_count; i++) {
         GuiWindow* window = find_window(desktop.order[i]);
-        if (window != 0) draw_window(window);
+        if (window != 0 && !window->minimized) draw_window(window);
     }
     if (desktop.height > STATUS_ROW_HEIGHT) {
         uint32_t reserved = desktop.width > 264U && desktop.item_total > desktop.page_size ? 264U : 0U;
@@ -1328,7 +1470,9 @@ static void draw_desktop(void) {
                 14U, DESKTOP_TEXT);
         }
     }
-    if (desktop.width != 0U && desktop.height != 0U) invert_cursor(desktop.cursor_x, desktop.cursor_y);
+    desktop.cursor_text = text_cursor_at(desktop.cursor_x, desktop.cursor_y);
+    if (desktop.width != 0U && desktop.height != 0U)
+        invert_cursor(desktop.cursor_x, desktop.cursor_y, desktop.cursor_text);
     console_present_rect(0U, 0U, desktop.width, desktop.height);
     desktop.dirty = 0;
 }
@@ -1348,23 +1492,68 @@ static uint32_t move_coordinate(uint32_t value, int32_t delta, uint32_t limit) {
 static GuiWindow* window_at(uint32_t x, uint32_t y) {
     for (uint32_t i = desktop.window_count; i > 0U; i--) {
         GuiWindow* window = find_window(desktop.order[i - 1U]);
-        if (window != 0 && in_rect(x, y, window->x, window->y, window->width, window->height)) return window;
+        if (window != 0 && !window->minimized
+            && in_rect(x, y, window->x, window->y, window->width, window->height)) return window;
     }
     return 0;
 }
 
-static uint32_t component_at(const GuiWindow* window, uint32_t x, uint32_t y) {
+static const GuiComponent* component_at_position(const GuiWindow* window, uint32_t x, uint32_t y) {
     if (!in_rect(x, y, window->x + CLIENT_X, window->y + CLIENT_Y,
             window->width - (WINDOW_WIDTH - CLIENT_WIDTH),
-            window->height - (WINDOW_HEIGHT - CLIENT_HEIGHT))) return 0U;
+            window->height - (WINDOW_HEIGHT - CLIENT_HEIGHT))) return 0;
     const GuiScene* scene = window->vm != 0 ? &window->vm->ui.scene : &window->scene;
     for (uint32_t i = scene->count; i > 0U; i--) {
         const GuiComponent* c = &scene->components[i - 1U];
         if (c->type != GUI_COMPONENT_LABEL && c->type != GUI_COMPONENT_FILE_HEADER
             && in_rect(x, y, window->x + CLIENT_X + c->x,
-                window->y + CLIENT_Y + c->y, c->width, c->height)) return c->id;
+                window->y + CLIENT_Y + c->y, c->width, c->height)) return c;
     }
-    return 0U;
+    return 0;
+}
+
+static uint32_t component_at(const GuiWindow* window, uint32_t x, uint32_t y) {
+    const GuiComponent* c = component_at_position(window, x, y);
+    return c != 0 ? c->id : 0U;
+}
+
+static int caption_hit(const GuiWindow* window, int kind, uint32_t x, uint32_t y) {
+    return in_rect(x, y, caption_button_x(window, kind), window->y + 3U,
+        CAPTION_BUTTON_WIDTH, CAPTION_BUTTON_HEIGHT);
+}
+
+static int title_hit(const GuiWindow* window, uint32_t x, uint32_t y) {
+    return window->width > 74U && in_rect(x, y, window->x, window->y, window->width - 74U, 27U);
+}
+
+static GuiEvent component_click(const GuiWindow* window, const GuiComponent* component,
+    uint32_t x, uint32_t y) {
+    int32_t position = 0;
+    if (component->type == GUI_COMPONENT_CELLS) {
+        uint32_t col = (x - window->x - CLIENT_X - component->x) / CELL_WIDTH;
+        uint32_t row = (y - window->y - CLIENT_Y - component->y) / CELL_HEIGHT;
+        position = (int32_t)(col | (row << 16));
+    }
+    return (GuiEvent){GUI_EVENT_CLICK, component->id, position, 0, 0U};
+}
+
+static int text_cursor_at(uint32_t x, uint32_t y) {
+    if (desktop.dragging || y < TASKBAR_HEIGHT
+        || (desktop.height > STATUS_ROW_HEIGHT && y >= desktop.height - STATUS_ROW_HEIGHT)
+        || (desktop.menu_open && in_rect(x, y, 0U, TASKBAR_HEIGHT,
+            TASKBAR_MENU_WIDTH, TASKBAR_MENU_ITEM_HEIGHT * 3U))) return 0;
+    GuiWindow* window = window_at(x, y);
+    if (window == 0) return 0;
+    const GuiComponent* c = component_at_position(window, x, y);
+    if (c == 0) return 0;
+    if (c->type == GUI_COMPONENT_INPUT) return 1;
+    if (c->type == GUI_COMPONENT_CELLS) {
+        uint32_t col = (x - window->x - CLIENT_X - c->x) / CELL_WIDTH;
+        uint32_t row = (y - window->y - CLIENT_Y - c->y) / CELL_HEIGHT;
+        return col < GUI_CELL_COLUMNS && row < GUI_CELL_ROWS
+            && (window->cells.cells[row][col].attributes & GUI_CELL_EDITABLE) != 0U;
+    }
+    return 0;
 }
 
 static void back_to_console(void) {
@@ -1394,18 +1583,22 @@ static int capture_hit(void) {
         }
         return 0;
     }
-    if (desktop.capture_kind != CAPTURE_COMPONENT && desktop.capture_kind != CAPTURE_CLOSE) return 0;
+    if (desktop.capture_kind != CAPTURE_COMPONENT && desktop.capture_kind != CAPTURE_CLOSE
+        && desktop.capture_kind != CAPTURE_MINIMIZE && desktop.capture_kind != CAPTURE_MAXIMIZE) return 0;
     window = find_window(desktop.capture_pid);
     if (window == 0 || window_at(desktop.cursor_x, desktop.cursor_y) != window) return 0;
-    if (desktop.capture_kind == CAPTURE_CLOSE)
-        return in_rect(desktop.cursor_x, desktop.cursor_y, window->x + window->width - 26U,
-            window->y + 3U, 21U, 20U);
+    if (desktop.capture_kind != CAPTURE_COMPONENT)
+        return caption_hit(window, desktop.capture_kind, desktop.cursor_x, desktop.cursor_y);
     return component_at(window, desktop.cursor_x, desktop.cursor_y) == desktop.capture_id;
 }
 
 static void mouse_press(void) {
     GuiWindow* window;
     desktop.capture_kind = CAPTURE_NONE;
+    window = find_window(desktop.title_click_pid);
+    if (window == 0 || desktop.menu_open || window_at(desktop.cursor_x, desktop.cursor_y) != window
+        || !title_hit(window, desktop.cursor_x, desktop.cursor_y))
+        desktop.title_click_pid = 0U;
     if (desktop.menu_open && in_rect(desktop.cursor_x, desktop.cursor_y, 4U, 3U, 34U, 22U)) {
         desktop.menu_open = 0;
         desktop.dirty = 1;
@@ -1455,19 +1648,26 @@ static void mouse_press(void) {
     if (window != 0) {
         focus_window(window->pid);
         desktop.capture_pid = window->pid;
-        if (in_rect(desktop.cursor_x, desktop.cursor_y, window->x + window->width - 26U, window->y + 3U, 21U, 20U)) {
+        if (caption_hit(window, CAPTURE_CLOSE, desktop.cursor_x, desktop.cursor_y)) {
             desktop.capture_kind = CAPTURE_CLOSE;
-        } else if (window->resizable && in_rect(desktop.cursor_x, desktop.cursor_y,
+        } else if (caption_hit(window, CAPTURE_MAXIMIZE, desktop.cursor_x, desktop.cursor_y)) {
+            desktop.capture_kind = CAPTURE_MAXIMIZE;
+        } else if (caption_hit(window, CAPTURE_MINIMIZE, desktop.cursor_x, desktop.cursor_y)) {
+            desktop.capture_kind = CAPTURE_MINIMIZE;
+        } else if (window->resizable && !window->maximized && in_rect(desktop.cursor_x, desktop.cursor_y,
                 window->x + window->width - 16U, window->y + window->height - 16U, 16U, 16U)) {
             desktop.capture_kind = CAPTURE_RESIZE;
             desktop.dragging = 1;
             desktop.drag_x = (int32_t)(window->x + window->width - desktop.cursor_x);
             desktop.drag_y = (int32_t)(window->y + window->height - desktop.cursor_y);
-        } else if (in_rect(desktop.cursor_x, desktop.cursor_y, window->x, window->y, window->width, 27U)) {
+        } else if (title_hit(window, desktop.cursor_x, desktop.cursor_y)) {
             desktop.capture_kind = CAPTURE_DRAG;
             desktop.dragging = 1;
             desktop.drag_x = (int32_t)(desktop.cursor_x - window->x);
             desktop.drag_y = (int32_t)(desktop.cursor_y - window->y);
+            desktop.drag_start_x = desktop.cursor_x;
+            desktop.drag_start_y = desktop.cursor_y;
+            desktop.drag_moved = 0;
         } else {
             desktop.capture_id = component_at(window, desktop.cursor_x, desktop.cursor_y);
             if (desktop.capture_id != 0U) desktop.capture_kind = CAPTURE_COMPONENT;
@@ -1497,8 +1697,11 @@ static int release_taskbar(void) {
             desktop.dirty = 1;
         }
     } else if (desktop.capture_kind == CAPTURE_TASKBAR_APP) {
-        if (capture_hit() && find_window(desktop.capture_pid) != 0)
-            focus_window(desktop.capture_pid);
+        GuiWindow* window = find_window(desktop.capture_pid);
+        if (capture_hit() && window != 0) {
+            if (!window->minimized && desktop.focus == window->pid) minimize_window(window);
+            else focus_window(window->pid);
+        }
     } else if (desktop.capture_kind == CAPTURE_MENU_CONSOLE) {
         if (capture_hit()) {
             back_to_console();
@@ -1517,9 +1720,44 @@ static int release_taskbar(void) {
     return 1;
 }
 
+static int release_window_button(void) {
+    if (desktop.capture_kind != CAPTURE_MINIMIZE && desktop.capture_kind != CAPTURE_MAXIMIZE) return 0;
+    GuiWindow* window = find_window(desktop.capture_pid);
+    if (window != 0 && capture_hit()) {
+        if (desktop.capture_kind == CAPTURE_MINIMIZE) minimize_window(window);
+        else toggle_maximize(window);
+    }
+    desktop.capture_kind = CAPTURE_NONE;
+    desktop.dragging = 0;
+    return 1;
+}
+
+static uint32_t distance(uint32_t a, uint32_t b) { return a > b ? a - b : b - a; }
+
+static void release_title_drag(GuiWindow* window) {
+    if (window == 0 || desktop.drag_moved || window_at(desktop.cursor_x, desktop.cursor_y) != window
+        || !title_hit(window, desktop.cursor_x, desktop.cursor_y)) {
+        desktop.title_click_pid = 0U;
+        return;
+    }
+    uint32_t now = system_uptime_ms();
+    if (desktop.title_click_pid == window->pid && (uint32_t)(now - desktop.title_click_time) <= TITLE_CLICK_MS
+        && distance(desktop.cursor_x, desktop.title_click_x) <= 4U
+        && distance(desktop.cursor_y, desktop.title_click_y) <= 4U) {
+        desktop.title_click_pid = 0U;
+        toggle_maximize(window);
+    } else {
+        desktop.title_click_pid = window->pid;
+        desktop.title_click_time = now;
+        desktop.title_click_x = desktop.cursor_x;
+        desktop.title_click_y = desktop.cursor_y;
+    }
+}
+
 static void mouse_release(void) {
     GuiWindow* window = find_window(desktop.capture_pid);
     if (release_taskbar()) return;
+    if (release_window_button()) return;
     if (desktop.capture_kind == CAPTURE_ICON && window_at(desktop.cursor_x, desktop.cursor_y) == 0
         && desktop.capture_app < desktop.item_count
         && in_rect(desktop.cursor_x, desktop.cursor_y,
@@ -1547,13 +1785,53 @@ static void mouse_release(void) {
         && window_at(desktop.cursor_x, desktop.cursor_y) == window
         && in_rect(desktop.cursor_x, desktop.cursor_y, window->x + window->width - 26U, window->y + 3U, 21U, 20U)) {
         if (request_close(window) < 0) set_status("Could not close task.");
+    } else if (desktop.capture_kind == CAPTURE_DRAG) {
+        release_title_drag(window);
     } else if (desktop.capture_kind == CAPTURE_COMPONENT && window != 0
         && window_at(desktop.cursor_x, desktop.cursor_y) == window
         && component_at(window, desktop.cursor_x, desktop.cursor_y) == desktop.capture_id) {
-        (void)send_event(window, (GuiEvent){GUI_EVENT_CLICK, desktop.capture_id, 0, 0, 0U});
+        const GuiComponent* component = component_at_position(window, desktop.cursor_x, desktop.cursor_y);
+        if (component != 0)
+            (void)send_event(window, component_click(window, component, desktop.cursor_x, desktop.cursor_y));
     }
     desktop.capture_kind = CAPTURE_NONE;
     desktop.dragging = 0;
+}
+
+static void drag_window(GuiWindow* window) {
+    if (window->maximized) {
+        if (distance(desktop.cursor_x, desktop.drag_start_x) < 4U
+            && distance(desktop.cursor_y, desktop.drag_start_y) < 4U) return;
+        toggle_maximize(window);
+        if ((uint32_t)desktop.drag_x >= window->width) desktop.drag_x = (int32_t)(window->width / 2U);
+        desktop.drag_moved = 1;
+    }
+    int32_t x = (int32_t)desktop.cursor_x - desktop.drag_x;
+    int32_t y = (int32_t)desktop.cursor_y - desktop.drag_y;
+    uint32_t usable_height = window->resizable && desktop.height > STATUS_ROW_HEIGHT
+        ? desktop.height - STATUS_ROW_HEIGHT : desktop.height;
+    uint32_t max_x = desktop.width > window->width ? desktop.width - window->width : 0U;
+    uint32_t max_y = usable_height > window->height ? usable_height - window->height : 0U;
+    uint32_t new_x = x < 0 ? 0U : (uint32_t)x > max_x ? max_x : (uint32_t)x;
+    uint32_t min_y = max_y >= TASKBAR_HEIGHT ? TASKBAR_HEIGHT : 0U;
+    uint32_t new_y = y < (int32_t)min_y ? min_y
+        : (uint32_t)y > max_y ? max_y : (uint32_t)y;
+    if (window->x != new_x || window->y != new_y) {
+        window->x = new_x;
+        window->y = new_y;
+        desktop.drag_moved = 1;
+        desktop.dirty = 1;
+    }
+}
+
+static void move_mouse_cursor(const MouseEvent* event) {
+    if (event->absolute) {
+        desktop.cursor_x = (uint32_t)(((uint64_t)(uint32_t)event->dx * desktop.width) >> 16);
+        desktop.cursor_y = (uint32_t)(((uint64_t)(uint32_t)event->dy * desktop.height) >> 16);
+    } else {
+        desktop.cursor_x = move_coordinate(desktop.cursor_x, event->dx, desktop.width);
+        desktop.cursor_y = move_coordinate(desktop.cursor_y, event->dy, desktop.height);
+    }
 }
 
 static void mouse_event(const MouseEvent* event, int result) {
@@ -1564,28 +1842,14 @@ static void mouse_event(const MouseEvent* event, int result) {
         WARNING_LOG("desktop mouse event queue overflow");
         desktop.capture_kind = CAPTURE_NONE;
         desktop.dragging = 0;
+        if (event->absolute) move_mouse_cursor(event);
         set_status("Mouse input overflow; action cancelled.");
     } else {
-        desktop.cursor_x = move_coordinate(desktop.cursor_x, event->dx, desktop.width);
-        desktop.cursor_y = move_coordinate(desktop.cursor_y, event->dy, desktop.height);
+        move_mouse_cursor(event);
         if (desktop.dragging && down) {
             GuiWindow* window = find_window(desktop.capture_pid);
             if (window != 0 && desktop.capture_kind == CAPTURE_DRAG) {
-                int32_t x = (int32_t)desktop.cursor_x - desktop.drag_x;
-                int32_t y = (int32_t)desktop.cursor_y - desktop.drag_y;
-                uint32_t usable_height = window->resizable && desktop.height > STATUS_ROW_HEIGHT
-                    ? desktop.height - STATUS_ROW_HEIGHT : desktop.height;
-                uint32_t max_x = desktop.width > window->width ? desktop.width - window->width : 0U;
-                uint32_t max_y = usable_height > window->height ? usable_height - window->height : 0U;
-                uint32_t new_x = x < 0 ? 0U : (uint32_t)x > max_x ? max_x : (uint32_t)x;
-                uint32_t min_y = max_y >= TASKBAR_HEIGHT ? TASKBAR_HEIGHT : 0U;
-                uint32_t new_y = y < (int32_t)min_y ? min_y
-                    : (uint32_t)y > max_y ? max_y : (uint32_t)y;
-                if (window->x != new_x || window->y != new_y) {
-                    window->x = new_x;
-                    window->y = new_y;
-                    desktop.dirty = 1;
-                }
+                drag_window(window);
             } else if (window != 0 && desktop.capture_kind == CAPTURE_RESIZE) {
                 int32_t w = (int32_t)desktop.cursor_x + desktop.drag_x - (int32_t)window->x;
                 int32_t h = (int32_t)desktop.cursor_y + desktop.drag_y - (int32_t)window->y;
@@ -1596,12 +1860,7 @@ static void mouse_event(const MouseEvent* event, int result) {
                 uint32_t height = h < 200 ? 200U : (uint32_t)h;
                 if (width > max_w) width = max_w;
                 if (height > max_h) height = max_h;
-                if (width != window->width || height != window->height) {
-                    window->width = width;
-                    window->height = height;
-                    desktop.dirty = 1;
-                    (void)send_event(window, (GuiEvent){GUI_EVENT_RESIZE, 0U, 0, 0, 0U});
-                }
+                set_window_geometry(window, window->x, window->y, width, height);
             }
         }
         if (down && !was_down) mouse_press();
@@ -1609,6 +1868,27 @@ static void mouse_event(const MouseEvent* event, int result) {
     }
     desktop.buttons = event->buttons;
     if (was_captured != capture_hit()) desktop.dirty = 1;
+}
+
+static void fit_display_window(GuiWindow* window) {
+    uint32_t old_width = window->width, old_height = window->height;
+    if (window->maximized) {
+        maximize_window(window);
+    } else {
+        uint32_t usable_height = window->resizable && desktop.height > STATUS_ROW_HEIGHT
+            ? desktop.height - STATUS_ROW_HEIGHT : desktop.height;
+        uint32_t width = window->width > desktop.width ? desktop.width : window->width;
+        uint32_t height = window->height > usable_height ? usable_height : window->height;
+        uint32_t max_x = desktop.width > width ? desktop.width - width : 0U;
+        uint32_t max_y = usable_height > height ? usable_height - height : 0U;
+        uint32_t x = window->x > max_x ? max_x : window->x;
+        uint32_t y = window->y > max_y ? max_y : window->y;
+        if (y < TASKBAR_HEIGHT && max_y >= TASKBAR_HEIGHT) y = TASKBAR_HEIGHT;
+        set_window_geometry(window, x, y, width, height);
+    }
+    if (window->resizable && window->vm == 0
+        && old_width == window->width && old_height == window->height)
+        (void)send_event(window, (GuiEvent){GUI_EVENT_RESIZE, 0U, 0, 0, 0U});
 }
 
 static void apply_display_request(void) {
@@ -1625,18 +1905,8 @@ static void apply_display_request(void) {
         if (desktop.cursor_y >= desktop.height) desktop.cursor_y = desktop.height - 1U;
         for (uint32_t i = 0U; i < GUI_WINDOW_MAX; i++) {
             GuiWindow* window = &desktop.windows[i];
-            uint32_t max_x, max_y, usable_height;
             if (window->pid == 0U) continue;
-            usable_height = window->resizable && desktop.height > STATUS_ROW_HEIGHT
-                ? desktop.height - STATUS_ROW_HEIGHT : desktop.height;
-            if (window->width > desktop.width) window->width = desktop.width;
-            if (window->height > usable_height) window->height = usable_height;
-            max_x = desktop.width > window->width ? desktop.width - window->width : 0U;
-            max_y = usable_height > window->height ? usable_height - window->height : 0U;
-            if (window->x > max_x) window->x = max_x;
-            if (window->y > max_y) window->y = max_y;
-            if (window->y < TASKBAR_HEIGHT && max_y >= TASKBAR_HEIGHT) window->y = TASKBAR_HEIGHT;
-            if (window->resizable) (void)send_event(window, (GuiEvent){GUI_EVENT_RESIZE, 0U, 0, 0, 0U});
+            fit_display_window(window);
         }
         desktop.capture_kind = CAPTURE_NONE;
         desktop.dragging = 0;
@@ -1690,6 +1960,7 @@ int gui_desktop_run(void) {
         MouseEvent mouse;
         int mouse_result, had_mouse = 0;
         uint32_t old_x = desktop.cursor_x, old_y = desktop.cursor_y;
+        int old_text = desktop.cursor_text;
         network_poll();
         app_manager_driver_tick();
         key = keyboard_poll_event();
@@ -1727,10 +1998,16 @@ int gui_desktop_run(void) {
         }
         if (running && desktop.dirty) draw_desktop();
         else if (running && had_mouse && (old_x != desktop.cursor_x || old_y != desktop.cursor_y)) {
-            invert_cursor(old_x, old_y);
-            invert_cursor(desktop.cursor_x, desktop.cursor_y);
-            console_present_rect(old_x, old_y, 9U, 15U);
-            console_present_rect(desktop.cursor_x, desktop.cursor_y, 9U, 15U);
+            uint32_t x = old_x, y = old_y;
+            invert_cursor(old_x, old_y, old_text);
+            desktop.cursor_text = text_cursor_at(desktop.cursor_x, desktop.cursor_y);
+            invert_cursor(desktop.cursor_x, desktop.cursor_y, desktop.cursor_text);
+            cursor_origin(&x, &y, old_text);
+            console_present_rect(x, y, 9U, 15U);
+            x = desktop.cursor_x;
+            y = desktop.cursor_y;
+            cursor_origin(&x, &y, desktop.cursor_text);
+            console_present_rect(x, y, 9U, 15U);
         }
         if (running) complete_ide_build();
         if (running && key.type == KEY_EVENT_NONE && !had_mouse) __asm__ volatile("hlt");

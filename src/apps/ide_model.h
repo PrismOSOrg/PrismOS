@@ -5,6 +5,7 @@
 
 #define IDE_MANIFEST "PROJECT.PRJ"
 #define IDE_GUI_LAYOUT "LAYOUT.H"
+#define IDE_GUI_LIBRARY "PRISMGUI.H"
 #define IDE_MANIFEST_MAX 96U
 #define IDE_SOURCE_MAX GUI_FILE_SEGMENT_SIZE
 #define IDE_PROJECT_BASE "/DATA/"
@@ -14,7 +15,8 @@
 enum { IDE_TARGET_APP, IDE_TARGET_PDR, IDE_TARGET_APPLICATION, IDE_TARGET_GUI };
 enum { IDE_MANIFEST_INVALID, IDE_MANIFEST_OK, IDE_MANIFEST_UNSUPPORTED_API };
 enum { IDE_TEXT_OK, IDE_TEXT_TOO_LARGE, IDE_TEXT_UNSUPPORTED, IDE_TEXT_MIXED_EOL };
-enum { IDE_SPACE, IDE_IDENTIFIER, IDE_KEYWORD, IDE_STRING, IDE_NUMBER, IDE_COMMENT, IDE_OPERATOR };
+enum { IDE_SPACE, IDE_IDENTIFIER, IDE_KEYWORD, IDE_STRING, IDE_NUMBER, IDE_COMMENT, IDE_OPERATOR,
+    IDE_BUILTIN, IDE_DIRECTIVE };
 
 typedef struct {
     char name[9], source[13];
@@ -36,7 +38,8 @@ int ide_text_decode(char* out, const char* raw, uint32_t size, uint32_t* length,
 uint32_t ide_token(const char* text, uint32_t available, int* kind);
 int ide_ident(char c);
 extern const char* const ide_keywords[];
+extern const char* const ide_builtins[];
 extern const char ide_application_starter[];
-extern const char ide_gui_starter[], ide_gui_layout[];
+extern const char ide_gui_starter[], ide_gui_layout[], ide_gui_library[];
 
 #endif

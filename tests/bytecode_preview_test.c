@@ -85,7 +85,7 @@ void log_write(const char* level, const char* path, int line, const char* messag
     (void)level; (void)path; (void)line; (void)message;
 }
 
-static uint8_t image[BCVM_IMAGE_HEADER_SIZE + 64U];
+static uint8_t image[BCVM_GUI_IMAGE_MAX];
 static uint32_t size;
 static BcvmPreview preview;
 
@@ -96,8 +96,10 @@ static void make_image(const uint8_t* code, uint32_t length, const char* data, u
     memcpy(image, "BCVM", 4U);
     image[4] = version;
     image[6] = api;
-    image[8] = (uint8_t)length;
-    image[12] = (uint8_t)data_size;
+    for (uint32_t i = 0; i < 4U; i++) {
+        image[8U + i] = (uint8_t)(length >> (i * 8U));
+        image[12U + i] = (uint8_t)(data_size >> (i * 8U));
+    }
     memcpy(image + BCVM_IMAGE_HEADER_SIZE, code, length);
     memcpy(image + BCVM_IMAGE_HEADER_SIZE + length, data, data_size);
     size = BCVM_IMAGE_HEADER_SIZE + length + data_size;
@@ -231,6 +233,241 @@ static void gui_applications(void) {
     assert(first.state == BCVM_PREVIEW_STEP_LIMIT);
 }
 
+static uint8_t program[8192];
+static uint32_t used;
+static void emit(uint8_t byte) { assert(used < sizeof(program)); program[used++] = byte; }
+static void word(uint32_t value) { for (uint32_t i = 0; i < 4U; i++) emit((uint8_t)(value >> (8U * i))); }
+static void push(uint32_t value) { emit(BCVM_OP_PUSH_I32); word(value); }
+static void local(uint8_t op, uint16_t index) { emit(op); emit((uint8_t)index); emit((uint8_t)(index >> 8)); }
+static void object(uint8_t id, uint8_t fields) { emit(BCVM_OP_OBJ_NEW); emit(id); emit(fields); }
+static void field(uint8_t op, uint8_t index) { emit(op); emit(index); }
+static void array(uint16_t length) { emit(BCVM_OP_ARR_NEW); emit((uint8_t)length); emit((uint8_t)(length >> 8)); }
+static void churn(uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) { object(3U, 1U); emit(BCVM_OP_POP); }
+}
+static void finish_preview(int32_t value) {
+    start(program, used, "", 0U);
+    while (preview.state == BCVM_PREVIEW_RUNNING) resume(0);
+    assert(preview.state == BCVM_PREVIEW_EXITED && preview.exit_code == value);
+}
+static void fault_preview(void) {
+    start(program, used, "", 0U);
+    while (preview.state == BCVM_PREVIEW_RUNNING) resume(0);
+    assert(preview.state == BCVM_PREVIEW_FAULT);
+}
+
+static void managed_objects(void) {
+    /* A caller's array keeps a cyclic object graph alive during callee allocation. */
+    used = 0U;
+    emit(BCVM_OP_ARR_NEW); emit(1); emit(0); local(BCVM_OP_STORE_LOCAL, 0);
+    object(1, 1); local(BCVM_OP_STORE_LOCAL, 1);
+    object(32, 1); local(BCVM_OP_STORE_LOCAL, 2);
+    local(BCVM_OP_LOAD_LOCAL, 1); local(BCVM_OP_LOAD_LOCAL, 2); field(BCVM_OP_OBJ_SET, 0);
+    local(BCVM_OP_LOAD_LOCAL, 2); local(BCVM_OP_LOAD_LOCAL, 1); field(BCVM_OP_OBJ_SET, 0);
+    local(BCVM_OP_LOAD_LOCAL, 0); push(0); local(BCVM_OP_LOAD_LOCAL, 1); emit(BCVM_OP_ARR_SET);
+    push(0); local(BCVM_OP_STORE_LOCAL, 1); push(0); local(BCVM_OP_STORE_LOCAL, 2);
+    emit(BCVM_OP_CALL); uint32_t call_target = used; word(0);
+    emit(BCVM_OP_POP);
+    local(BCVM_OP_LOAD_LOCAL, 0); push(0); emit(BCVM_OP_ARR_GET);
+    field(BCVM_OP_OBJ_GET, 0); emit(BCVM_OP_OBJ_CLASS); emit(BCVM_OP_RET);
+    uint32_t sub = used;
+    for (uint32_t i = 0; i < 4U; i++) program[call_target + i] = (uint8_t)(sub >> (8U * i));
+    churn(300); push(0); emit(BCVM_OP_RET);
+    finish_preview(32);
+
+    /* Unreachable cycles are reclaimed; an encoded stale handle cannot alias a reuse. */
+    used = 0U;
+    object(4, 1); local(BCVM_OP_STORE_LOCAL, 0);
+    object(5, 1); local(BCVM_OP_STORE_LOCAL, 1);
+    local(BCVM_OP_LOAD_LOCAL, 0); local(BCVM_OP_LOAD_LOCAL, 1); field(BCVM_OP_OBJ_SET, 0);
+    local(BCVM_OP_LOAD_LOCAL, 1); local(BCVM_OP_LOAD_LOCAL, 0); field(BCVM_OP_OBJ_SET, 0);
+    local(BCVM_OP_LOAD_LOCAL, 0); push(0x40000000U); emit(BCVM_OP_BIT_XOR); local(BCVM_OP_STORE_LOCAL, 2);
+    push(0); local(BCVM_OP_STORE_LOCAL, 0); push(0); local(BCVM_OP_STORE_LOCAL, 1);
+    churn(300);
+    local(BCVM_OP_LOAD_LOCAL, 2); push(0x40000000U); emit(BCVM_OP_BIT_XOR);
+    emit(BCVM_OP_OBJ_CLASS); emit(BCVM_OP_RET);
+    fault_preview();
+
+    used = 0U; churn(500); push(9); emit(BCVM_OP_RET); finish_preview(9);
+    used = 0U; object(17, 16); churn(300); emit(BCVM_OP_OBJ_CLASS); emit(BCVM_OP_RET); finish_preview(17);
+    used = 0U; object(1, 16); field(BCVM_OP_OBJ_GET, 15); emit(BCVM_OP_RET); finish_preview(0);
+    used = 0U;
+    emit(BCVM_OP_ARR_NEW); emit(8); emit(0); emit(BCVM_OP_POP);
+    emit(BCVM_OP_ARR_NEW); emit(8); emit(0); local(BCVM_OP_STORE_LOCAL, 0);
+    local(BCVM_OP_LOAD_LOCAL, 0); push(7); object(27, 0); emit(BCVM_OP_ARR_SET);
+    for (uint32_t i = 0; i < 150U; i++) {
+        emit(BCVM_OP_ARR_NEW); emit(8); emit(0); emit(BCVM_OP_POP);
+    }
+    local(BCVM_OP_LOAD_LOCAL, 0); push(7); emit(BCVM_OP_ARR_GET);
+    emit(BCVM_OP_OBJ_CLASS); emit(BCVM_OP_RET); finish_preview(27);
+    used = 0U;
+    for (uint16_t i = 0; i < 129U; i++) { object(1, 0); local(BCVM_OP_STORE_LOCAL, i); }
+    fault_preview();
+
+    used = 0U; push(0); emit(BCVM_OP_OBJ_CLASS); fault_preview();
+    used = 0U; push(1); field(BCVM_OP_OBJ_GET, 0); fault_preview();
+    used = 0U; object(1, 1); push(7); field(BCVM_OP_OBJ_SET, 1); fault_preview();
+    used = 0U; object(1, 0); field(BCVM_OP_OBJ_GET, 0); fault_preview();
+    used = 0U; object(0, 0); fault_preview();
+    used = 0U; object(33, 0); fault_preview();
+    used = 0U; object(1, 17); fault_preview();
+    used = 0U; emit(BCVM_OP_OBJ_NEW); emit(1); fault_preview();
+    used = 0U; emit(BCVM_OP_OBJ_GET); fault_preview();
+    used = 0U; emit(BCVM_OP_OBJ_SET); fault_preview();
+    used = 0U; emit(BCVM_OP_OBJ_CLASS); fault_preview();
+    used = 0U; object(1, 0); emit(BCVM_OP_STR_LEN); fault_preview();
+    used = 0U; emit(BCVM_OP_TRAP); fault_preview();
+}
+
+static void managed_strings(void) {
+    used = 0U;
+    object(1, 1); local(BCVM_OP_STORE_LOCAL, 0);
+    local(BCVM_OP_LOAD_LOCAL, 0); emit(BCVM_OP_READ_TEXT); field(BCVM_OP_OBJ_SET, 0);
+    for (uint32_t i = 0; i < 80U; i++) { emit(BCVM_OP_READ_TEXT); emit(BCVM_OP_POP); }
+    local(BCVM_OP_LOAD_LOCAL, 0); field(BCVM_OP_OBJ_GET, 0); push(4);
+    emit(BCVM_OP_STR_EQ); emit(BCVM_OP_RET);
+    start(program, used, "kept", 4U);
+    const BcvmPreviewInput first = {4U, "kept"};
+    const BcvmPreviewInput later = {100U,
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"};
+    assert(preview.state == BCVM_PREVIEW_TEXT);
+    resume(&first);
+    for (uint32_t i = 0; i < 80U; i++) {
+        assert(preview.state == BCVM_PREVIEW_TEXT);
+        resume(&later);
+    }
+    assert(preview.state == BCVM_PREVIEW_EXITED && preview.exit_code == 1);
+
+    used = 0U;
+    emit(BCVM_OP_READ_TEXT); local(BCVM_OP_STATIC_SET, 0);
+    for (uint32_t i = 0; i < 80U; i++) { emit(BCVM_OP_READ_TEXT); emit(BCVM_OP_POP); }
+    local(BCVM_OP_STATIC_GET, 0); push(4);
+    emit(BCVM_OP_STR_EQ); emit(BCVM_OP_RET);
+    start(program, used, "kept", 4U);
+    resume(&first);
+    for (uint32_t i = 0; i < 80U; i++) {
+        assert(preview.state == BCVM_PREVIEW_TEXT);
+        resume(&later);
+    }
+    assert(preview.state == BCVM_PREVIEW_EXITED && preview.exit_code == 1);
+
+    /* Local, array and stack roots survive compaction independently. */
+    used = 0U;
+    emit(BCVM_OP_READ_TEXT); local(BCVM_OP_STORE_LOCAL, 0);
+    emit(BCVM_OP_ARR_NEW); emit(1); emit(0); local(BCVM_OP_STORE_LOCAL, 1);
+    local(BCVM_OP_LOAD_LOCAL, 1); push(0); emit(BCVM_OP_READ_TEXT); emit(BCVM_OP_ARR_SET);
+    emit(BCVM_OP_READ_TEXT);
+    for (uint32_t i = 0; i < 80U; i++) { emit(BCVM_OP_READ_TEXT); emit(BCVM_OP_POP); }
+    push(0x00080004U); emit(BCVM_OP_STR_EQ);
+    local(BCVM_OP_LOAD_LOCAL, 0); push(4); emit(BCVM_OP_STR_EQ); emit(BCVM_OP_BIT_AND);
+    local(BCVM_OP_LOAD_LOCAL, 1); push(0); emit(BCVM_OP_ARR_GET);
+    push(0x00040004U); emit(BCVM_OP_STR_EQ); emit(BCVM_OP_BIT_AND); emit(BCVM_OP_RET);
+    start(program, used, "keepsafehold", 12U);
+    const BcvmPreviewInput keep = {4U, "keep"}, safe = {4U, "safe"}, hold = {4U, "hold"};
+    resume(&keep); resume(&safe); resume(&hold);
+    for (uint32_t i = 0; i < 80U; i++) {
+        assert(preview.state == BCVM_PREVIEW_TEXT);
+        resume(&later);
+    }
+    assert(preview.state == BCVM_PREVIEW_EXITED && preview.exit_code == 1);
+
+    used = 0U;
+    for (uint16_t i = 0; i < 65U; i++) {
+        emit(BCVM_OP_READ_TEXT); local(BCVM_OP_STORE_LOCAL, i);
+    }
+    start(program, used, "", 0U);
+    for (uint32_t i = 0; i < 64U; i++) {
+        assert(preview.state == BCVM_PREVIEW_TEXT);
+        resume(&first);
+    }
+    assert(preview.state == BCVM_PREVIEW_TEXT);
+    resume(&first);
+    assert(preview.state == BCVM_PREVIEW_FAULT);
+
+    used = 0U;
+    for (uint16_t i = 0; i < 41U; i++) {
+        emit(BCVM_OP_READ_TEXT); local(BCVM_OP_STORE_LOCAL, i);
+    }
+    start(program, used, "", 0U);
+    for (uint32_t i = 0; i < 40U; i++) {
+        assert(preview.state == BCVM_PREVIEW_TEXT);
+        resume(&later);
+    }
+    assert(preview.state == BCVM_PREVIEW_TEXT);
+    resume(&later);
+    assert(preview.state == BCVM_PREVIEW_FAULT);
+}
+
+static void managed_array_graphs(void) {
+    used = 0U;
+    array(1); emit(BCVM_OP_POP);
+    object(6, 1); local(BCVM_OP_STORE_LOCAL, 0);
+    array(1); local(BCVM_OP_STORE_LOCAL, 1);
+    object(7, 1); local(BCVM_OP_STORE_LOCAL, 2);
+    local(BCVM_OP_LOAD_LOCAL, 0); local(BCVM_OP_LOAD_LOCAL, 1); field(BCVM_OP_OBJ_SET, 0);
+    local(BCVM_OP_LOAD_LOCAL, 1); push(0); local(BCVM_OP_LOAD_LOCAL, 2); emit(BCVM_OP_ARR_SET);
+    local(BCVM_OP_LOAD_LOCAL, 2); local(BCVM_OP_LOAD_LOCAL, 0); field(BCVM_OP_OBJ_SET, 0);
+    push(0); local(BCVM_OP_STORE_LOCAL, 1); push(0); local(BCVM_OP_STORE_LOCAL, 2);
+    for (uint32_t i = 0; i < 150U; i++) { array(1); emit(BCVM_OP_POP); }
+    array(1000); emit(BCVM_OP_POP); array(1000); emit(BCVM_OP_POP);
+    churn(200);
+    local(BCVM_OP_LOAD_LOCAL, 0); field(BCVM_OP_OBJ_GET, 0); push(0); emit(BCVM_OP_ARR_GET);
+    field(BCVM_OP_OBJ_GET, 0); emit(BCVM_OP_OBJ_CLASS); emit(BCVM_OP_RET);
+    finish_preview(6);
+
+    used = 0U;
+    array(1); emit(BCVM_OP_POP);
+    object(6, 1); local(BCVM_OP_STORE_LOCAL, 0);
+    array(1); local(BCVM_OP_STORE_LOCAL, 1);
+    local(BCVM_OP_LOAD_LOCAL, 0); local(BCVM_OP_LOAD_LOCAL, 1); field(BCVM_OP_OBJ_SET, 0);
+    local(BCVM_OP_LOAD_LOCAL, 1); push(0); local(BCVM_OP_LOAD_LOCAL, 0); emit(BCVM_OP_ARR_SET);
+    local(BCVM_OP_LOAD_LOCAL, 0); push(0x40000000U); emit(BCVM_OP_BIT_XOR); local(BCVM_OP_STORE_LOCAL, 2);
+    push(0); local(BCVM_OP_STORE_LOCAL, 0); push(0); local(BCVM_OP_STORE_LOCAL, 1);
+    churn(300);
+    local(BCVM_OP_LOAD_LOCAL, 2); push(0x40000000U); emit(BCVM_OP_BIT_XOR);
+    emit(BCVM_OP_OBJ_CLASS); emit(BCVM_OP_RET);
+    fault_preview();
+
+    used = 0U; array(600); local(BCVM_OP_STORE_LOCAL, 0); array(425); fault_preview();
+    used = 0U;
+    for (uint16_t i = 0; i < 65U; i++) { array(1); local(BCVM_OP_STORE_LOCAL, i); }
+    fault_preview();
+}
+
+static void managed_gui_slots(void) {
+    used = 0U;
+    object(1, 1); local(BCVM_OP_STORE_LOCAL, 0);
+    local(BCVM_OP_LOAD_LOCAL, 0); emit(BCVM_OP_APPLICATION); emit(APP_API_GUI_WAIT);
+    field(BCVM_OP_OBJ_SET, 0);
+    churn(150);
+    emit(BCVM_OP_APPLICATION); emit(APP_API_GUI_WAIT); emit(BCVM_OP_POP);
+    local(BCVM_OP_LOAD_LOCAL, 0); field(BCVM_OP_OBJ_GET, 0); emit(BCVM_OP_RET);
+    make_image(program, used, "", 0U, BCVM_GUI_VERSION, PRISM_APPLICATION_API);
+    ApplicationGui first = {0}, second = {0};
+    bytecode_vm_gui_slice(0, image, size, 0, &first, 0);
+    bytecode_vm_gui_slice(1, image, size, 0, &second, 0);
+    assert(first.waiting && second.waiting);
+    first.events[0] = 11; first.count = 1;
+    second.events[0] = 22; second.count = 1;
+    bytecode_vm_gui_slice(0, image, size, 0, &first, 1);
+    bytecode_vm_gui_slice(1, image, size, 0, &second, 1);
+    assert(first.waiting && second.waiting);
+    first.events[first.head] = 1; first.count = 1;
+    second.events[second.head] = 1; second.count = 1;
+    bytecode_vm_gui_slice(0, image, size, 0, &first, 1);
+    bytecode_vm_gui_slice(1, image, size, 0, &second, 1);
+    assert(first.state == BCVM_PREVIEW_EXITED && first.exit_code == 11);
+    assert(second.state == BCVM_PREVIEW_EXITED && second.exit_code == 22);
+}
+
+static void static_storage_faults(void) {
+    used = 0U; emit(BCVM_OP_STATIC_GET); fault_preview();
+    used = 0U; local(BCVM_OP_STATIC_GET, BCVM_STATIC_MAX); fault_preview();
+    used = 0U; local(BCVM_OP_STATIC_SET, 0); fault_preview();
+    used = 0U; push(1); local(BCVM_OP_STATIC_SET, BCVM_STATIC_MAX); fault_preview();
+    used = 0U; local(BCVM_OP_STATIC_GET, BCVM_STATIC_MAX - 1U); emit(BCVM_OP_RET); finish_preview(0);
+}
+
 int main(void) {
     const uint8_t interactive[] = {BCVM_OP_PRINT_STR, 0, 0, 5, 0, BCVM_OP_READ_TEXT,
         BCVM_OP_PRINT_STR_VAL, BCVM_OP_READ_INT, BCVM_OP_RET};
@@ -260,5 +497,11 @@ int main(void) {
     assert(preview.state == BCVM_PREVIEW_STEP_LIMIT);
     applications();
     gui_applications();
+    managed_objects();
+    managed_array_graphs();
+    managed_strings();
+    managed_gui_slots();
+    static_storage_faults();
     puts("PrismCC preview tests passed");
+    return 0;
 }
