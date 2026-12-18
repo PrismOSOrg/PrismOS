@@ -10,6 +10,8 @@
 #include "filesystem/vfs.h"
 #include "input/keyboard.h"
 #include "interrupts/interrupts.h"
+#include "memory/paging.h"
+#include "memory/pmm.h"
 #include "commands/command.h"
 
 #define BCVM_STACK_MAX 256U
@@ -70,7 +72,13 @@ typedef struct {
 
 static BytecodeVmContext app_vm_context;
 static BytecodeVmContext preview_vm_context;
-static BytecodeVmContext gui_vm_contexts[APP_GUI_SLOTS];
+typedef struct GuiVmContext {
+    uint32_t slot;
+    BytecodeVmContext context;
+    struct GuiVmContext* next;
+} GuiVmContext;
+
+static GuiVmContext* gui_vm_contexts;
 static BytecodeVmContext* active_vm_context;
 
 #define vm_input_buffer (active_vm_context->input_buffer)
@@ -2025,21 +2033,40 @@ void bytecode_vm_preview_slice(const uint8_t* image, uint32_t image_size,
 }
 
 void bytecode_vm_gui_discard(uint32_t slot) {
-    if (slot >= APP_GUI_SLOTS) return;
-    gui_vm_contexts[slot].active_call = 0U;
-    gui_vm_contexts[slot].image = 0;
+    GuiVmContext** link = &gui_vm_contexts;
+    while (*link != 0 && (*link)->slot != slot) link = &(*link)->next;
+    if (*link != 0) {
+        GuiVmContext* entry = *link;
+        *link = entry->next;
+        pmm_free_pages(entry, (sizeof(*entry) + 4095U) / 4096U);
+    }
 }
 
 void bytecode_vm_gui_slice(uint32_t slot, const uint8_t* image, uint32_t size, const char* package,
     ApplicationGui* gui, int resume) {
-    if (slot >= APP_GUI_SLOTS) {
-        ERROR_LOG("BCVM invalid GUI runtime slot");
-        gui->state = BCVM_PREVIEW_FAULT;
-        return;
-    }
     if (gui->state != BCVM_PREVIEW_RUNNING || (gui->waiting && gui->count == 0U)) return;
+    GuiVmContext* entry = gui_vm_contexts;
+    while (entry != 0 && entry->slot != slot) entry = entry->next;
+    if (entry == 0) {
+        if (resume) {
+            ERROR_LOG("BCVM missing GUI runtime context");
+            gui->state = BCVM_PREVIEW_FAULT;
+            return;
+        }
+        entry = pmm_alloc_pages_below((sizeof(*entry) + 4095U) / 4096U,
+            PAGING_KERNEL_IDENTITY_LIMIT);
+        if (entry == 0) {
+            ERROR_LOG("BCVM GUI runtime allocation failed");
+            gui->state = BCVM_PREVIEW_FAULT;
+            return;
+        }
+        *entry = (GuiVmContext){0};
+        entry->slot = slot;
+        entry->next = gui_vm_contexts;
+        gui_vm_contexts = entry;
+    }
     gui->waiting = 0U;
-    BytecodeVmContext* context = &gui_vm_contexts[slot];
+    BytecodeVmContext* context = &entry->context;
     int result = bytecode_vm_run_context(image, size, package, context, UINT32_MAX, resume, 0, 0, gui);
     if (result == 0) {
         gui->state = BCVM_PREVIEW_EXITED;

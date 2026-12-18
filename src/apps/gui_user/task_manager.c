@@ -4,7 +4,7 @@
 typedef struct {
     char app_id[GUI_APP_ID_MAX];
     char message[GUI_TEXT_MAX];
-    uint32_t selected;
+    uint32_t selected, offset;
     uint32_t rows[4];
     int input_active;
 } TaskManager;
@@ -15,9 +15,15 @@ static void render(TaskManager* state) {
     char text[GUI_TEXT_MAX], number[11];
     gui_clear(&scene, sizeof(scene));
     gui_component(&scene, GUI_COMPONENT_LABEL, 0U, 12, 10, 490, 24, "Running applications");
+    while (state->offset > 0U) {
+        gui_clear(&task, sizeof(task));
+        task.index = state->offset;
+        if (gui_call(GUI_SERVICE_TASK_INFO, &task, 0U) == 0) break;
+        state->offset -= 4U;
+    }
     for (uint32_t i = 0U; i < 4U; i++) {
         gui_clear(&task, sizeof(task));
-        task.index = i;
+        task.index = state->offset + i;
         state->rows[i] = 0U;
         if (gui_call(GUI_SERVICE_TASK_INFO, &task, 0U) != 0) continue;
         state->rows[i] = task.pid;
@@ -32,11 +38,17 @@ static void render(TaskManager* state) {
         gui_component(&scene, GUI_COMPONENT_ROW, 100U + i, 12, (uint16_t)(42U + i * 32U),
             490, 28, text);
     }
-    gui_component(&scene, GUI_COMPONENT_LABEL, 0U, 12, 188, 490, 20, "Application ID");
-    gui_component(&scene, GUI_COMPONENT_INPUT, 1U, 12, 212, 260, 32, state->app_id);
-    gui_component(&scene, GUI_COMPONENT_BUTTON, 2U, 280, 212, 100, 32, "Open");
-    gui_component(&scene, GUI_COMPONENT_BUTTON, 3U, 390, 212, 112, 32, "Close task");
-    gui_component(&scene, GUI_COMPONENT_LABEL, 0U, 12, 258, 490, 24, state->message);
+    if (state->offset > 0U)
+        gui_component(&scene, GUI_COMPONENT_BUTTON, 4U, 300, 180, 90, 26, "Previous");
+    gui_clear(&task, sizeof(task));
+    task.index = state->offset + 4U;
+    if (gui_call(GUI_SERVICE_TASK_INFO, &task, 0U) == 0)
+        gui_component(&scene, GUI_COMPONENT_BUTTON, 5U, 400, 180, 90, 26, "Next");
+    gui_component(&scene, GUI_COMPONENT_LABEL, 0U, 12, 212, 490, 20, "Application ID");
+    gui_component(&scene, GUI_COMPONENT_INPUT, 1U, 12, 236, 260, 32, state->app_id);
+    gui_component(&scene, GUI_COMPONENT_BUTTON, 2U, 280, 236, 100, 32, "Open");
+    gui_component(&scene, GUI_COMPONENT_BUTTON, 3U, 390, 236, 112, 32, "Close task");
+    gui_component(&scene, GUI_COMPONENT_LABEL, 0U, 12, 282, 490, 24, state->message);
     (void)gui_call(GUI_SERVICE_PRESENT, &scene, 0U);
 }
 
@@ -65,6 +77,10 @@ void _start(void) {
                         gui_copy(state.message, closed == 0 ? "Task closed." : closed == 1
                             ? "Close requested; check the app window." : "Could not close task.", sizeof(state.message));
                     }
+                } else if (event.id == 4U && state.offset >= 4U) {
+                    state.offset -= 4U;
+                } else if (event.id == 5U) {
+                    state.offset += 4U;
                 } else if (event.id >= 100U && event.id < 104U) {
                     state.selected = state.rows[event.id - 100U];
                     state.input_active = 0;

@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "apps/gui_desktop.c"
+#include "host_pmm_stub.h"
 
 static uint32_t sample_x, sample_y, sample_color;
 static uint8_t cursor_pixels[800U * 600U];
@@ -9,10 +10,29 @@ static uint8_t icon_package[16384];
 static uint32_t icon_package_size;
 static char last_icon_path[GUI_PATH_MAX];
 static uint32_t test_time;
+static uint32_t discarded_gui_pid;
+
+static void reset_desktop(void) {
+    for (uint32_t i = 0U; i < desktop.window_capacity; i++) {
+        if (desktop.windows[i] != 0) {
+            if (desktop.windows[i]->vm != 0)
+                pmm_free_pages(desktop.windows[i]->vm,
+                    (sizeof(GuiVmWindow) + GUI_PAGE_SIZE - 1U) / GUI_PAGE_SIZE);
+            release_window_slot(i);
+        }
+    }
+    if (desktop.windows != 0)
+        pmm_free_pages(desktop.windows, window_index_pages(desktop.window_capacity));
+    memset(&desktop, 0, sizeof(desktop));
+    for (uint32_t i = 0U; i < 4U; i++) assert(allocate_window_slot() == i);
+}
 
 uint32_t system_uptime_ms(void) { return test_time; }
 int process_kill(uint32_t pid) { (void)pid; return 0; }
-void bytecode_vm_gui_discard(uint32_t slot) { (void)slot; }
+void bytecode_vm_gui_discard(uint32_t slot) { discarded_gui_pid = slot; }
+int bytecode_vm_gui_valid_image(const uint8_t* image, uint32_t size) {
+    return image != 0 && size != 0U;
+}
 void bytecode_vm_preview_discard(void) {}
 
 int vfs_read_file_segment(const char* path, uint32_t offset, char* out,
@@ -51,7 +71,7 @@ static void test_ide_icon(void) {
 
     GuiDirectory directory = {.path = "/DATA", .count = 2U,
         .entries = {{.name = "PRISMIDE.APP"}, {.name = "SUB", .directory = 1}}};
-    GuiWindow* window = &desktop.windows[0];
+    GuiWindow* window = desktop.windows[0];
     copy_text(window->id, "filemngr", sizeof(window->id));
     load_file_icons(window, &directory, 0U);
     assert(window->file_icons[0].has_icon && !window->file_icons[1].has_icon);
@@ -86,11 +106,15 @@ static void test_ide_icon(void) {
     put32(icon_package + 16U, icon_offset);
     read_item_icon(&item, "/DESKTOP/BMPVIEW.APP");
     assert(item.has_icon);
-    desktop.windows[0].taskbar_icon = item;
+    desktop.windows[0]->taskbar_icon = item;
 }
 
 void console_fill_rgb_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t color) {
     if (in_rect(sample_x, sample_y, x, y, width, height)) sample_color = color;
+}
+
+void desktop_background_draw(const DesktopBackground* background, uint32_t width, uint32_t height) {
+    console_fill_rgb_rect(0U, 0U, width, height, background->setting.color);
 }
 
 void console_fill_rgb_round_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
@@ -154,16 +178,19 @@ static void press_taskbar(uint32_t index) {
 }
 
 static void test_window_management(void) {
-    static GuiVmWindow vm;
-    memset(&desktop, 0, sizeof(desktop));
+    reset_desktop();
+    GuiVmWindow* vm = pmm_alloc_pages_below((sizeof(*vm) + GUI_PAGE_SIZE - 1U) / GUI_PAGE_SIZE,
+        PAGING_KERNEL_IDENTITY_LIMIT);
+    assert(vm != 0);
+    memset(vm, 0, sizeof(*vm));
     desktop.width = 800U;
     desktop.height = 600U;
     desktop.window_count = 2U;
     desktop.order[0] = desktop.taskbar_order[0] = 1U;
     desktop.order[1] = desktop.taskbar_order[1] = 2U;
     desktop.focus = 2U;
-    GuiWindow* first = &desktop.windows[0];
-    GuiWindow* second = &desktop.windows[1];
+    GuiWindow* first = desktop.windows[0];
+    GuiWindow* second = desktop.windows[1];
     first->pid = 1U;
     first->x = 40U; first->y = 60U;
     first->width = WINDOW_WIDTH; first->height = WINDOW_HEIGHT;
@@ -228,7 +255,7 @@ static void test_window_management(void) {
 
     focus_window(second->pid);
     assert(!second->minimized);
-    GuiWindow* hidden = &desktop.windows[2];
+    GuiWindow* hidden = desktop.windows[2];
     hidden->pid = 3U;
     hidden->minimized = 1;
     hidden->width = WINDOW_WIDTH; hidden->height = WINDOW_HEIGHT;
@@ -238,22 +265,22 @@ static void test_window_management(void) {
     assert(close_window(first->pid) == 0 && desktop.focus == second->pid);
     assert(hidden->minimized && desktop.window_count == 2U);
 
-    second->vm = &vm;
-    vm.ui.scene.count = 1U;
-    vm.ui.scene.components[0] = (GuiComponent){GUI_COMPONENT_INPUT, 1U, 12U, 12U, 500U, 28U, ""};
+    second->vm = vm;
+    vm->ui.scene.count = 1U;
+    vm->ui.scene.components[0] = (GuiComponent){GUI_COMPONENT_INPUT, 1U, 12U, 12U, 500U, 28U, ""};
     toggle_maximize(second);
-    assert(second->maximized && vm.ui.scene.components[0].width == 764U);
+    assert(second->maximized && vm->ui.scene.components[0].width == 764U);
     minimize_window(second);
     assert(second->minimized && second->maximized && desktop.focus == 0U);
     focus_window(second->pid);
     assert(!second->minimized && second->maximized);
     toggle_maximize(second);
-    assert(!second->maximized && vm.ui.scene.components[0].width == 500U);
+    assert(!second->maximized && vm->ui.scene.components[0].width == 500U);
     assert(close_window(second->pid) == 0 && desktop.focus == 0U && hidden->minimized);
 }
 
 static void test_absolute_mouse(void) {
-    memset(&desktop, 0, sizeof(desktop));
+    reset_desktop();
     desktop.width = 800U;
     desktop.height = 600U;
     MouseEvent event = {0, 0, 0U, 1U};
@@ -277,9 +304,59 @@ static void test_absolute_mouse(void) {
     assert(desktop.cursor_x == 1919U && desktop.cursor_y == 540U);
 }
 
+static void test_many_windows(void) {
+    reset_desktop();
+    desktop.width = 800U;
+    desktop.height = 600U;
+    for (uint32_t i = 0U; i < 4U; i++)
+        attach_window(i, i + 1U, "app", 3U, 0, 0, 0);
+    GuiWindow* first = desktop.windows[0];
+    pmm_fail_after = 0;
+    assert(allocate_window_slot() == UINT32_MAX);
+    assert(desktop.window_count == 4U && desktop.windows[0] == first);
+    pmm_fail_after = 1;
+    assert(allocate_window_slot() == UINT32_MAX);
+    assert(desktop.window_capacity == 8U && desktop.windows[0] == first);
+    uint8_t image[] = {1U};
+    pmm_fail_after = 1;
+    assert(open_gui_vm(image, sizeof(image), "vm", 2U, 0, 0U) == 0U);
+    assert(desktop.window_count == 4U && desktop.windows[4] == 0);
+    pmm_fail_after = -1;
+    for (uint32_t i = 4U; i < 12U; i++) {
+        uint32_t slot = allocate_window_slot();
+        assert(slot == i);
+        attach_window(slot, i + 1U, "app", 3U, 0, 0, 0);
+    }
+    assert(desktop.window_count == 12U && desktop.window_capacity >= 12U);
+    assert(desktop.taskbar_first > 0U);
+    uint32_t x, width;
+    assert(!taskbar_tab_rect(0U, &x, &width));
+    assert(taskbar_tab_rect(11U, &x, &width));
+    uint32_t previous = desktop.taskbar_first;
+    desktop.cursor_x = desktop.width - 2U * TASKBAR_SCROLL_WIDTH + 5U;
+    desktop.cursor_y = 10U;
+    mouse_press();
+    assert(desktop.capture_kind == CAPTURE_TASKBAR_PREV && release_taskbar());
+    assert(desktop.taskbar_first == previous - 1U);
+    focus_window(1U);
+    assert(taskbar_tab_rect(0U, &x, &width) && desktop.taskbar_first == 0U);
+    assert(close_window(5U) == 0 && find_window(5U) == 0);
+    uint32_t vm_pid = open_gui_vm(image, sizeof(image), "vm", 2U, 0, 0U);
+    assert(vm_pid >= PROCESS_PID_LIMIT && desktop.window_count == 12U);
+    assert(find_window(vm_pid) != 0 && find_window(vm_pid)->vm != 0);
+    assert(close_window(vm_pid) == 0 && discarded_gui_pid == vm_pid);
+    assert(allocate_window_slot() == 4U);
+    attach_window(4U, 20U, "new", 3U, 0, 0, 0);
+    assert(desktop.window_count == 12U && find_window(20U) != 0);
+    while (desktop.window_count != 0U)
+        assert(close_window(desktop.order[desktop.window_count - 1U]) == 0);
+    reset_desktop();
+}
+
 int main(void) {
+    reset_desktop();
     test_ide_icon();
-    GuiWindow* window = &desktop.windows[0];
+    GuiWindow* window = desktop.windows[0];
     sample_x = 3U;
     sample_y = 4U;
     sample_color = UINT32_MAX;
@@ -407,7 +484,7 @@ int main(void) {
     desktop.capture_kind = CAPTURE_NONE;
     assert(color_at(window, desktop.cursor_x, desktop.cursor_y) == 0x9B4D50U);
 
-    GuiWindow* second_window = &desktop.windows[1];
+    GuiWindow* second_window = desktop.windows[1];
     second_window->pid = 2U;
     copy_text(second_window->name, "BMPVIEW", sizeof(second_window->name));
     desktop.window_count = 2U;
@@ -497,5 +574,7 @@ int main(void) {
     assert(desktop.console_requested && !desktop.menu_open);
     test_window_management();
     test_absolute_mouse();
+    test_many_windows();
+    reset_desktop();
     return 0;
 }

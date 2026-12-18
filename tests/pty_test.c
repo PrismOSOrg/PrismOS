@@ -4,6 +4,11 @@
 
 #include "platform/process.h"
 #include "platform/pty.h"
+#include "host_pmm_stub.h"
+
+void log_write(const char* level, const char* file, int line, const char* message) {
+    (void)level; (void)file; (void)line; (void)message;
+}
 
 static uint8_t user_memory[4][2048];
 
@@ -31,7 +36,7 @@ static int call(uint32_t pid, uint32_t operation, const PtyRequest* request) {
 }
 
 int main(void) {
-    uint32_t first, second, reused, occupied[PTY_MAX - 2U], unavailable;
+    uint32_t first, second, reused, occupied[12], unavailable;
     uint8_t input[PTY_BUFFER_CAPACITY + 10U], output[PTY_BUFFER_CAPACITY + 10U];
     PtySize size;
     for (uint32_t i = 0U; i < sizeof(input); i++) input[i] = (uint8_t)i;
@@ -67,10 +72,12 @@ int main(void) {
     assert(pty_resize(first, 1U, 120U, 40U) == 0);
     assert(pty_get_size(first, 2U, &size) == 0 && size.generation == 2U);
     assert(pty_get_size(second, 4U, &size) == 0 && size.columns == 100U && size.rows == 30U);
-    for (uint32_t i = 0U; i < PTY_MAX - 2U; i++)
+    for (uint32_t i = 0U; i < 12U; i++)
         assert(pty_create(1U, 2U, 80U, 25U, &occupied[i]) == 0);
+    pmm_fail_after = 0;
     assert(pty_create(1U, 2U, 80U, 25U, &unavailable) == PTY_ERROR);
-    for (uint32_t i = 0U; i < PTY_MAX - 2U; i++)
+    pmm_fail_after = -1;
+    for (uint32_t i = 0U; i < 12U; i++)
         assert(pty_close(occupied[i], 1U) == 0 && pty_close(occupied[i], 2U) == 0);
 
     assert(pty_write(first, 2U, (const uint8_t*)"tail", 4U) == 4);
@@ -115,5 +122,6 @@ int main(void) {
     assert(call(1U, PTY_OP_CLOSE, &request) == 0);
     assert(call(2U, PTY_OP_READ, &request) == PTY_HANGUP);
     assert(call(2U, PTY_OP_CLOSE, &request) == 0);
+    assert(pmm_live_allocations == 0U);
     return 0;
 }

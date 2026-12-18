@@ -5,12 +5,12 @@
 #include "debug/log.h"
 #include "display/console.h"
 #include "interrupts/irq.h"
+#include "memory/pmm.h"
 #include "platform/io.h"
 
 #define PAGE_SIZE 4096U
 #define PAGE_ENTRIES 1024U
-#define BOOTSTRAP_PT_COUNT 128U
-#define IDENTITY_BOOT_END 0x04000000U
+#define BOOTSTRAP_PT_COUNT (PAGING_KERNEL_IDENTITY_LIMIT / 0x00400000U + 112U)
 
 #define PAGE_DIR_INDEX(x) (((x) >> 22) & 0x3FFU)
 #define PAGE_TABLE_INDEX(x) (((x) >> 12) & 0x3FFU)
@@ -21,13 +21,17 @@ extern uint8_t __kernel_start;
 extern uint8_t __kernel_end;
 
 static uint32_t page_directory[PAGE_ENTRIES] __attribute__((aligned(PAGE_SIZE)));
-static uint32_t user_page_directories[PAGING_USER_SPACE_MAX][PAGE_ENTRIES]
-    __attribute__((aligned(PAGE_SIZE)));
-static uint32_t user_page_tables[PAGING_USER_SPACE_MAX][PAGE_ENTRIES]
-    __attribute__((aligned(PAGE_SIZE)));
-static uint8_t user_page_space_used[PAGING_USER_SPACE_MAX];
+typedef struct UserPageSpace {
+    uint32_t* directory;
+    uint32_t* table;
+    uint32_t id;
+    struct UserPageSpace* next;
+} UserPageSpace;
+
+static UserPageSpace* user_page_spaces;
+static uint32_t next_user_page_space_id = 1U;
 static uint32_t kernel_page_directory_physical;
-static int active_user_page_space = -1;
+static UserPageSpace* active_user_page_space;
 /* Early boot uses a static page-table pool to avoid allocator recursion while
  * PMM and paging are brought up together. */
 static uint32_t page_table_pool[BOOTSTRAP_PT_COUNT][PAGE_ENTRIES] __attribute__((aligned(PAGE_SIZE)));
@@ -123,17 +127,20 @@ uint32_t paging_get_physical(uint32_t virt)
     return (entry & 0xFFFFF000U) | (virt & 0xFFFU);
 }
 
-static int paging_user_space_valid(const paging_user_space_t* space)
+static UserPageSpace* paging_user_space_find(const paging_user_space_t* space)
 {
-    return space != 0
-        && space->slot < PAGING_USER_SPACE_MAX
-        && user_page_space_used[space->slot] != 0U;
+    if (space != 0 && space->slot != 0U) {
+        for (UserPageSpace* current = user_page_spaces; current != 0; current = current->next) {
+            if (current->id == space->slot) return current;
+        }
+    }
+    return 0;
 }
 
 int paging_user_space_is_active(const paging_user_space_t* space)
 {
-    return paging_user_space_valid(space)
-        && active_user_page_space == (int)space->slot;
+    UserPageSpace* found = paging_user_space_find(space);
+    return found != 0 && active_user_page_space == found;
 }
 
 static int paging_user_space_copy_valid(const paging_user_space_t* space,
@@ -149,7 +156,7 @@ static int paging_user_space_copy_valid(const paging_user_space_t* space,
 
     while (address < end) {
         uint32_t page_index = PAGE_TABLE_INDEX(address);
-        uint32_t entry = user_page_tables[space->slot][page_index];
+        uint32_t entry = active_user_page_space->table[page_index];
         uint32_t page_end = (address & 0xFFFFF000U) + PAGE_SIZE;
 
         if ((entry & (PAGING_FLAG_PRESENT | PAGING_FLAG_USER))
@@ -166,27 +173,46 @@ static int paging_user_space_copy_valid(const paging_user_space_t* space,
 
 int paging_user_space_create(paging_user_space_t* out_space)
 {
+    UserPageSpace* space;
+    uint32_t first_id;
     if (out_space == 0 || !paging_enabled) {
         return -1;
     }
 
-    for (uint8_t slot = 0U; slot < PAGING_USER_SPACE_MAX; ++slot) {
-        if (user_page_space_used[slot] != 0U) {
-            continue;
-        }
-
-        for (uint32_t index = 0U; index < PAGE_ENTRIES; ++index) {
-            user_page_directories[slot][index] = page_directory[index];
-            user_page_tables[slot][index] = 0U;
-        }
-
-        user_page_directories[slot][USER_PAGE_DIRECTORY_INDEX] = 0U;
-        user_page_space_used[slot] = 1U;
-        out_space->slot = slot;
-        return 0;
+    space = pmm_alloc_pages_below(1U, PAGING_KERNEL_IDENTITY_LIMIT);
+    if (space == 0) return -1;
+    space->directory = pmm_alloc_pages_below(1U, PAGING_KERNEL_IDENTITY_LIMIT);
+    space->table = pmm_alloc_pages_below(1U, PAGING_KERNEL_IDENTITY_LIMIT);
+    if (space->directory == 0 || space->table == 0) {
+        if (space->directory != 0) pmm_free_page(space->directory);
+        if (space->table != 0) pmm_free_page(space->table);
+        pmm_free_page(space);
+        return -1;
     }
-
-    return -1;
+    if (next_user_page_space_id == 0U) next_user_page_space_id = 1U;
+    first_id = next_user_page_space_id;
+    for (;;) {
+        paging_user_space_t candidate = {next_user_page_space_id};
+        if (paging_user_space_find(&candidate) == 0) break;
+        if (++next_user_page_space_id == 0U) next_user_page_space_id = 1U;
+        if (next_user_page_space_id == first_id) {
+            ERROR_LOG("paging: address-space identifier space exhausted");
+            pmm_free_page(space->directory);
+            pmm_free_page(space->table);
+            pmm_free_page(space);
+            return -1;
+        }
+    }
+    for (uint32_t index = 0U; index < PAGE_ENTRIES; ++index) {
+        space->directory[index] = page_directory[index];
+        space->table[index] = 0U;
+    }
+    space->directory[USER_PAGE_DIRECTORY_INDEX] = 0U;
+    space->id = next_user_page_space_id++;
+    space->next = user_page_spaces;
+    user_page_spaces = space;
+    out_space->slot = space->id;
+    return 0;
 }
 
 int paging_user_space_map(const paging_user_space_t* space,
@@ -196,8 +222,9 @@ int paging_user_space_map(const paging_user_space_t* space,
     uint32_t directory_index;
     uint32_t* directory;
     uint32_t* table;
+    UserPageSpace* found = paging_user_space_find(space);
 
-    if (!paging_user_space_valid(space)
+    if (found == 0
         || (virtual_address & (PAGE_SIZE - 1U)) != 0U
         || (physical_address & (PAGE_SIZE - 1U)) != 0U
         || virtual_address < PAGING_USER_BASE
@@ -206,16 +233,16 @@ int paging_user_space_map(const paging_user_space_t* space,
         return -1;
     }
 
-    directory = user_page_directories[space->slot];
+    directory = found->directory;
     directory_index = PAGE_DIR_INDEX(virtual_address);
     if (directory_index != USER_PAGE_DIRECTORY_INDEX) {
         return -1;
     }
 
     directory[directory_index] = (uint32_t)(uintptr_t)
-        user_page_tables[space->slot]
+        found->table
         | PAGING_FLAG_PRESENT | PAGING_FLAG_READ_WRITE | PAGING_FLAG_USER;
-    table = user_page_tables[space->slot];
+    table = found->table;
     page_index = PAGE_TABLE_INDEX(virtual_address);
     if ((table[page_index] & PAGING_FLAG_PRESENT) != 0U) {
         return -1;
@@ -223,7 +250,7 @@ int paging_user_space_map(const paging_user_space_t* space,
 
     table[page_index] = physical_address | flags
         | PAGING_FLAG_PRESENT | PAGING_FLAG_USER;
-    if (active_user_page_space == (int)space->slot && paging_enabled) {
+    if (active_user_page_space == found && paging_enabled) {
         invlpg((void*)(uintptr_t)virtual_address);
     }
     return 0;
@@ -232,13 +259,14 @@ int paging_user_space_map(const paging_user_space_t* space,
 int paging_user_space_unmap(const paging_user_space_t* space, uint32_t virtual_address)
 {
     uint32_t index;
-    if (!paging_user_space_valid(space) || (virtual_address & (PAGE_SIZE - 1U)) != 0U
+    UserPageSpace* found = paging_user_space_find(space);
+    if (found == 0 || (virtual_address & (PAGE_SIZE - 1U)) != 0U
         || virtual_address < PAGING_USER_BASE
         || virtual_address >= PAGING_USER_BASE + PAGING_USER_SIZE) return -1;
     index = PAGE_TABLE_INDEX(virtual_address);
-    if ((user_page_tables[space->slot][index] & PAGING_FLAG_PRESENT) == 0U) return -1;
-    user_page_tables[space->slot][index] = 0U;
-    if (active_user_page_space == (int)space->slot && paging_enabled)
+    if ((found->table[index] & PAGING_FLAG_PRESENT) == 0U) return -1;
+    found->table[index] = 0U;
+    if (active_user_page_space == found && paging_enabled)
         invlpg((void*)(uintptr_t)virtual_address);
     return 0;
 }
@@ -281,35 +309,37 @@ int paging_user_space_copy_to(const paging_user_space_t* space,
 
 void paging_user_space_destroy(const paging_user_space_t* space)
 {
-    if (!paging_user_space_valid(space)) {
+    UserPageSpace* found = paging_user_space_find(space);
+    UserPageSpace** link = &user_page_spaces;
+    if (found == 0) {
         return;
     }
 
-    if (active_user_page_space == (int)space->slot) {
+    if (active_user_page_space == found) {
         paging_kernel_space_activate();
     }
-
-    for (uint32_t index = 0U; index < PAGE_ENTRIES; ++index) {
-        user_page_directories[space->slot][index] = 0U;
-        user_page_tables[space->slot][index] = 0U;
-    }
-    user_page_space_used[space->slot] = 0U;
+    while (*link != found) link = &(*link)->next;
+    *link = found->next;
+    pmm_free_page(found->directory);
+    pmm_free_page(found->table);
+    pmm_free_page(found);
 }
 
 int paging_user_space_activate(const paging_user_space_t* space)
 {
-    if (!paging_user_space_valid(space)) {
+    UserPageSpace* found = paging_user_space_find(space);
+    if (found == 0) {
         return -1;
     }
 
-    active_user_page_space = (int)space->slot;
-    write_cr3((uint32_t)(uintptr_t)user_page_directories[space->slot]);
+    active_user_page_space = found;
+    write_cr3((uint32_t)(uintptr_t)found->directory);
     return 0;
 }
 
 void paging_kernel_space_activate(void)
 {
-    active_user_page_space = -1;
+    active_user_page_space = 0;
     write_cr3(kernel_page_directory_physical);
 }
 
@@ -329,9 +359,8 @@ void paging_init(const FramebufferInfo *framebuffer)
     memory_zero(page_directory, sizeof(page_directory));
     page_table_pool_used = 0U;
 
-    /* Identity-map a conservative early region so existing physical-pointer
-     * code continues to run after CR0.PG is enabled. */
-    map_identity_range(0x00000000U, IDENTITY_BOOT_END, PAGING_FLAG_READ_WRITE);
+    /* Physical allocations below the user-space boundary remain directly accessible. */
+    map_identity_range(0x00000000U, PAGING_KERNEL_IDENTITY_LIMIT, PAGING_FLAG_READ_WRITE);
 
     uint32_t kernel_start = (uint32_t)(uintptr_t)&__kernel_start;
     uint32_t kernel_end = (uint32_t)(uintptr_t)&__kernel_end;

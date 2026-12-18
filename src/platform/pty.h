@@ -5,7 +5,6 @@
 
 #include "platform/pty_protocol.h"
 
-#define PTY_MAX 8U
 #define PTY_BUFFER_CAPACITY 1024U
 
 /* Operations must be serialized in kernel context, not called from interrupts.

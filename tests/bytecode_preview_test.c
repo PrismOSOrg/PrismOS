@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include "host_pmm_stub.h"
 
 #include "apps/app_format.h"
 #include "apps/application_api.h"
@@ -208,6 +209,23 @@ static void gui_applications(void) {
     bytecode_vm_gui_slice(0U, image, size, 0, &first, 1);
     assert(first.state == BCVM_PREVIEW_EXITED && first.exit_code == 2);
     bytecode_vm_gui_discard(1U);
+
+    ApplicationGui many[8] = {0};
+    for (uint32_t i = 0U; i < 8U; i++) {
+        bytecode_vm_gui_slice(i + 10U, image, size, 0, &many[i], 0);
+        assert(many[i].waiting && !strcmp(application_gui_text(&many[i], 3), "Hi"));
+    }
+    assert(application_gui_event(&many[7], &type) == 0);
+    assert(application_gui_event(&many[7], &enter) == 0);
+    bytecode_vm_gui_slice(17U, image, size, 0, &many[7], 1);
+    assert(!strcmp(application_gui_text(&many[7], 3), "Z"));
+    assert(!strcmp(application_gui_text(&many[0], 3), "Hi"));
+    for (uint32_t i = 0U; i < 8U; i++) bytecode_vm_gui_discard(i + 10U);
+    pmm_fail_after = 0;
+    ApplicationGui failed = {0};
+    bytecode_vm_gui_slice(20U, image, size, 0, &failed, 0);
+    assert(failed.state == BCVM_PREVIEW_FAULT);
+    pmm_fail_after = -1;
 
     assert(application_gui_set(&second, APP_API_GUI_BUTTON, 2, "duplicate", 9U) == PRISM_APP_INVALID);
     assert(application_gui_set(&second, APP_API_GUI_BUTTON, 5, "Done", 4U) == 0);

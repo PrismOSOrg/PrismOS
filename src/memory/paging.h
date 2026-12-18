@@ -12,12 +12,12 @@
 #define PAGING_FLAG_CACHE_DISABLE 0x010U
 #define PAGING_FLAG_GLOBAL        0x100U
 
-#define PAGING_USER_SPACE_MAX 16U
 #define PAGING_USER_BASE 0x40000000U
+#define PAGING_KERNEL_IDENTITY_LIMIT PAGING_USER_BASE
 #define PAGING_USER_SIZE 0x00400000U
 
 typedef struct {
-    uint8_t slot;
+    uint32_t slot;
 } paging_user_space_t;
 
 /* Enable early x86 paging. This implementation uses identity mapping in

@@ -68,7 +68,7 @@ typedef struct {
     int32_t status;
     uint32_t saved_eflags;
     uint32_t active;
-    uint8_t address_space_slot;
+    uint32_t address_space_slot;
     uint8_t driver_services_enabled;
     uint8_t stop_requested;
     uint8_t driver_runtime_handle;

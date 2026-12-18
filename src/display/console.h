@@ -56,6 +56,8 @@ void console_set_cursor_visible(int visible);
 void console_set_cursor(int x, int y);
 void console_draw_pixel(int x, int y, VGA_Color color);
 void console_draw_rgb_pixel(uint32_t x, uint32_t y, uint32_t rgb);
+/* Draw a tightly packed 0x00RRGGBB image at the origin. */
+void console_blit_rgb(const uint32_t* pixels, uint32_t width, uint32_t height);
 void console_blend_rgb_pixel(uint32_t x, uint32_t y, uint32_t rgb, uint8_t alpha);
 void console_invert_pixel(uint32_t x, uint32_t y);
 void console_fill_rgb_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t rgb);

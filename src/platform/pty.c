@@ -1,25 +1,32 @@
 #include "platform/pty.h"
 
+#include "debug/log.h"
+#include "memory/paging.h"
+#include "memory/pmm.h"
 #include "platform/process.h"
+
+#define PTY_PAGE_SIZE 4096U
+#define PTY_PAGES ((sizeof(Pty) + PTY_PAGE_SIZE - 1U) / PTY_PAGE_SIZE)
 
 typedef struct {
     uint8_t bytes[PTY_BUFFER_CAPACITY];
     uint32_t head, count;
 } PtyQueue;
 
-typedef struct {
+typedef struct Pty {
     uint32_t id, master_pid, slave_pid;
     PtySize size;
     PtyQueue to_master, to_slave;
+    struct Pty* next;
 } Pty;
 
-static Pty ptys[PTY_MAX];
+static Pty* ptys;
 static uint32_t next_id = 1U;
 
 static Pty* find_pty(uint32_t id) {
     if (id == 0U) return 0;
-    for (uint32_t i = 0U; i < PTY_MAX; i++) {
-        if (ptys[i].id == id) return &ptys[i];
+    for (Pty* pty = ptys; pty != 0; pty = pty->next) {
+        if (pty->id == id) return pty;
     }
     return 0;
 }
@@ -32,22 +39,31 @@ static int live_process(uint32_t pid) {
 
 int pty_create(uint32_t master_pid, uint32_t slave_pid, uint16_t columns,
     uint16_t rows, uint32_t* id) {
-    Pty* pty = 0;
+    Pty* pty;
     if (id == 0 || columns == 0U || rows == 0U || master_pid == slave_pid
         || !live_process(master_pid) || !live_process(slave_pid)) return PTY_ERROR;
-    for (uint32_t i = 0U; i < PTY_MAX; i++) {
-        if (ptys[i].id == 0U) {
-            pty = &ptys[i];
-            break;
+    pty = pmm_alloc_pages_below(PTY_PAGES, PAGING_KERNEL_IDENTITY_LIMIT);
+    if (pty == 0) {
+        ERROR_LOG("PTY allocation failed");
+        return PTY_ERROR;
+    }
+    if (next_id == 0U) next_id = 1U;
+    uint32_t first_id = next_id;
+    while (find_pty(next_id) != 0) {
+        if (++next_id == 0U) next_id = 1U;
+        if (next_id == first_id) {
+            ERROR_LOG("PTY identifier space exhausted");
+            pmm_free_pages(pty, PTY_PAGES);
+            return PTY_ERROR;
         }
     }
-    if (pty == 0) return PTY_ERROR;
-    while (next_id == 0U || find_pty(next_id) != 0) next_id++;
     *pty = (Pty){0};
     pty->id = next_id++;
     pty->master_pid = master_pid;
     pty->slave_pid = slave_pid;
     pty->size = (PtySize){columns, rows, 1U};
+    pty->next = ptys;
+    ptys = pty;
     *id = pty->id;
     return 0;
 }
@@ -143,14 +159,21 @@ int pty_close(uint32_t id, uint32_t pid) {
         pty->slave_pid = 0U;
         pty->to_slave.count = 0U;
     } else return PTY_ERROR;
-    if (pty->master_pid == 0U && pty->slave_pid == 0U) *pty = (Pty){0};
+    if (pty->master_pid == 0U && pty->slave_pid == 0U) {
+        Pty** link = &ptys;
+        while (*link != pty) link = &(*link)->next;
+        *link = pty->next;
+        pmm_free_pages(pty, PTY_PAGES);
+    }
     return 0;
 }
 
 void pty_close_process(uint32_t pid) {
     if (pid == 0U) return;
-    for (uint32_t i = 0U; i < PTY_MAX; i++) {
-        if (ptys[i].id != 0U && (ptys[i].master_pid == pid || ptys[i].slave_pid == pid))
-            (void)pty_close(ptys[i].id, pid);
+    for (Pty* pty = ptys; pty != 0;) {
+        Pty* next = pty->next;
+        if (pty->master_pid == pid || pty->slave_pid == pid)
+            (void)pty_close(pty->id, pid);
+        pty = next;
     }
 }

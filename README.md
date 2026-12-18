@@ -262,7 +262,15 @@ VGA device and VirtualBox's VBE-compatible graphics adapter when the framebuffer
 and video memory support those modes. Other graphics devices retain their
 bootloader-selected mode and report that live switching is unavailable.
 Resolution changes last until reboot; the desktop background choice lasts until
-the desktop is closed. Neither is saved to disk.
+it is changed. In Settings, choose a preset color, enter a six-digit RGB hex
+color, or select a BMP with **Choose BMP**. Images are centered and cropped to
+fill the screen; the BMP formats supported by the viewer are supported here too.
+The selection is saved in `/DATA/BACKGRND.DAT`. Keep the image at its selected
+path: if it cannot be loaded on a later startup, the desktop uses its default
+color and reports the error. A failed selection or save leaves the previous
+background unchanged. On an existing disk, copy the new `SETTINGS.APP` from
+`build/APPS` or the ISO's `boot/apps` to `/DESKTOP` while the disk is not in use;
+valid installed apps are not automatically replaced.
 
 Desktop applications are native 32-bit user-mode executables loaded from real
 files. On first boot with no `/DESKTOP` directory, the boot media installs
@@ -276,12 +284,19 @@ To use an updated File Manager on an existing disk, copy the new
 not upgraded automatically.
 Task Manager opens an app by its lowercase filename stem, searching `/DESKTOP`
 then `/APPS`, and lists desktop applications rather than kernel activities or
-resident drivers.
-Up to twelve user processes and four desktop windows are supported. Sixteen
-user address-space slots are shared with isolated drivers; closing the desktop
-terminates its applications. Floating-point instructions are not available to
-these processes. The desktop starts with the blue background; Settings can
-change it for the current desktop session.
+resident drivers. Use Previous/Next to browse its list and the taskbar arrows
+to reach windows that do not fit. On an existing disk, copy the new
+`TASKMNGR.APP` from `build/APPS` or the ISO's `boot/apps` to `/DESKTOP` while
+the disk is not in use to update Task Manager.
+
+Processes, user address spaces, desktop windows, PTYs, and terminal sessions
+are allocated as needed instead of using fixed slot counts. Creation can still
+fail when resources are exhausted or fragmented. The 32-bit kernel currently
+uses only physical memory below 1 GiB for these allocations, even if more RAM
+is present; process IDs and each application's address space are also finite.
+Closing the desktop terminates its applications. Floating-point instructions
+are not available to user processes. The desktop defaults to a blue background
+until a saved selection is available.
 
 To add an application, follow `src/apps/gui_user/task_manager.c`: implement
 `_start`, build a scene using the components and services in
@@ -353,9 +368,9 @@ creation is available to user processes through
 `src/platform/terminal_session_client.h`: open an absolute `.APP` path with
 the `PRISM_APP_FLAG_TERMINAL` flag, then use the returned PTY ID; the child
 obtains that ID through `TERMINAL_SESSION_SELF`. Closing a session or its
-owner terminates its child. At most eight sessions can be active, subject to
-available process and address-space slots. `make test-terminal-session` tests
-session ownership and cleanup.
+owner terminates its child. Sessions are subject to available memory and
+process resources. `make test-terminal-session` tests session ownership and
+cleanup.
 
 The desktop installs `TERMINAL.APP` in `/DESKTOP` and its shell executable in
 `/APPS/SHELL.APP` once, without overwriting existing files. Open Terminal to
@@ -364,7 +379,7 @@ to close it, **+** to add one, and **[]** to open another window. Use **^** and
 **v** for scrollback. Each tab has its own input, history, working directory,
 output, and scrollback. Drag the bottom-right corner
 to resize the window; dimensions are propagated to every tab's PTY. Up to four
-tabs fit in a window, subject to the global eight-session limit. Closing a tab
+tabs fit in a window. Closing a tab
 or window terminates its own shell processes. Existing disks keep their installed
 app: to use a newer Terminal build, replace `/DESKTOP/TERMINAL.APP` with
 `build/APPS/TERMINAL.APP` while the disk is not in use.

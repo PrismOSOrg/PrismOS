@@ -619,6 +619,27 @@ void console_draw_rgb_pixel(uint32_t x, uint32_t y, uint32_t rgb) {
     framebuffer_write_pixel(x, y, framebuffer_make_rgb_pixel(rgb));
 }
 
+void console_blit_rgb(const uint32_t* pixels, uint32_t width, uint32_t height) {
+    uint32_t visible_width, visible_height;
+    if (!console.ready || pixels == 0 || width == 0U || height == 0U
+        || width > UINT32_MAX / height) return;
+    visible_width = width < console.framebuffer.width ? width : console.framebuffer.width;
+    visible_height = height < console.framebuffer.height ? height : console.framebuffer.height;
+    if (!rgb_clip_enabled && console.framebuffer.bytes_per_pixel == 4U
+        && console.framebuffer.red_position == 16U && console.framebuffer.red_mask_size == 8U
+        && console.framebuffer.green_position == 8U && console.framebuffer.green_mask_size == 8U
+        && console.framebuffer.blue_position == 0U && console.framebuffer.blue_mask_size == 8U) {
+        for (uint32_t y = 0U; y < visible_height; y++) {
+            uint32_t* row = (uint32_t*)(framebuffer_base() + y * console.framebuffer.pitch);
+            for (uint32_t x = 0U; x < visible_width; x++) row[x] = pixels[y * width + x] & 0xFFFFFFU;
+        }
+    } else {
+        for (uint32_t y = 0U; y < visible_height; y++)
+            for (uint32_t x = 0U; x < visible_width; x++)
+                console_draw_rgb_pixel(x, y, pixels[y * width + x]);
+    }
+}
+
 static uint32_t framebuffer_read_component(uint32_t pixel, uint8_t position, uint8_t size) {
     uint32_t maximum, value;
     if (size == 0U || position >= 32U) return 0U;

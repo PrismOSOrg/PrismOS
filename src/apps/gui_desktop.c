@@ -4,6 +4,7 @@
 #include "apps/app_loader.h"
 #include "apps/bmp.h"
 #include "apps/bytecode_vm.h"
+#include "apps/desktop_background.h"
 #include "apps/gui_protocol.h"
 #include "apps/gui_bitmap.h"
 #include "apps/gui_cells.h"
@@ -19,6 +20,8 @@
 #include "input/keyboard.h"
 #include "input/mouse.h"
 #include "interrupts/interrupts.h"
+#include "memory/paging.h"
+#include "memory/pmm.h"
 #include "net/network.h"
 #include "platform/io.h"
 #include "platform/process.h"
@@ -41,7 +44,7 @@
 #define CLIENT_WIDTH 524U
 #define CLIENT_HEIGHT 360U
 #define GUI_EVENT_QUEUE 32U
-#define GUI_WINDOW_MAX APP_GUI_SLOTS
+#define GUI_PAGE_SIZE 4096U
 #define DESKTOP_ITEMS_MAX 192U
 #define DESKTOP_CELL_WIDTH 100U
 #define DESKTOP_CELL_HEIGHT 100U
@@ -52,6 +55,8 @@
 #define IDE_APP_PATH "/DESKTOP/PRISMIDE.APP"
 #define TASKBAR_HEIGHT 28U
 #define TASKBAR_LAUNCHER_WIDTH 44U
+#define TASKBAR_MIN_TAB_WIDTH 96U
+#define TASKBAR_SCROLL_WIDTH 24U
 #define TASKBAR_MENU_WIDTH 168U
 #define TASKBAR_MENU_ITEM_HEIGHT 24U
 #define CAPTION_BUTTON_WIDTH 21U
@@ -92,9 +97,10 @@ typedef struct {
 
 typedef struct {
     uint32_t width, height, cursor_x, cursor_y;
-    GuiWindow windows[GUI_WINDOW_MAX];
-    uint32_t order[GUI_WINDOW_MAX], window_count, focus;
-    uint32_t taskbar_order[GUI_WINDOW_MAX];
+    GuiWindow** windows;
+    uint32_t* order;
+    uint32_t* taskbar_order;
+    uint32_t window_capacity, window_count, focus, taskbar_first;
     TtfFont font;
     char status[GUI_TEXT_MAX];
     uint8_t buttons;
@@ -103,7 +109,8 @@ typedef struct {
     int capture_kind, dragging, drag_moved;
     int32_t drag_x, drag_y;
     int dirty, font_failed, cursor_text;
-    uint32_t background, theme, display_available;
+    DesktopBackground background;
+    uint32_t display_available;
     uint32_t pending_width, pending_height, pending_pid;
     uint32_t item_count, item_total, item_offset, page_size, columns;
     int console_requested, menu_open;
@@ -113,9 +120,8 @@ typedef struct {
 enum { CAPTURE_NONE, CAPTURE_ICON, CAPTURE_CLOSE, CAPTURE_COMPONENT, CAPTURE_DRAG, CAPTURE_RESIZE,
     CAPTURE_PREV, CAPTURE_NEXT, CAPTURE_TASKBAR_APP, CAPTURE_LAUNCHER,
     CAPTURE_MENU_CONSOLE, CAPTURE_MENU_RESTART, CAPTURE_MENU_SHUTDOWN,
-    CAPTURE_MINIMIZE, CAPTURE_MAXIMIZE };
+    CAPTURE_MINIMIZE, CAPTURE_MAXIMIZE, CAPTURE_TASKBAR_PREV, CAPTURE_TASKBAR_NEXT };
 static Desktop desktop;
-static GuiVmWindow gui_vms[GUI_WINDOW_MAX];
 static uint32_t next_gui_pid = PROCESS_PID_LIMIT;
 static GuiScene scene_buffer;
 static GuiDirectory directory_buffer;
@@ -135,6 +141,7 @@ static int ide_preview_resume, ide_input_ready;
 static int reload_desktop(void);
 static int capture_hit(void);
 static void read_item_icon(DesktopItem* item, const char* path);
+static void taskbar_show(uint32_t pid);
 
 static void copy_text(char* destination, const char* source, uint32_t capacity) {
     uint32_t i = 0U;
@@ -174,8 +181,9 @@ static int valid_text(const char* text, uint32_t capacity) {
 }
 
 static GuiWindow* find_window(uint32_t pid) {
-    for (uint32_t i = 0U; i < GUI_WINDOW_MAX; i++) {
-        if (desktop.windows[i].pid == pid && pid != 0U) return &desktop.windows[i];
+    for (uint32_t i = 0U; i < desktop.window_capacity; i++) {
+        if (desktop.windows[i] != 0 && desktop.windows[i]->pid == pid && pid != 0U)
+            return desktop.windows[i];
     }
     return 0;
 }
@@ -212,9 +220,9 @@ static int send_event(GuiWindow* window, GuiEvent event) {
 }
 
 static void notify_tasks(void) {
-    for (uint32_t i = 0U; i < GUI_WINDOW_MAX; i++) {
-        GuiWindow* window = &desktop.windows[i];
-        if (window->pid != 0U) {
+    for (uint32_t i = 0U; i < desktop.window_capacity; i++) {
+        GuiWindow* window = desktop.windows[i];
+        if (window != 0 && window->pid != 0U) {
             (void)send_event(window, (GuiEvent){GUI_EVENT_TASKS_CHANGED, 0U, 0, 0, 0U});
         }
     }
@@ -231,6 +239,7 @@ static void focus_window(uint32_t pid) {
             for (uint32_t j = i + 1U; j < desktop.window_count; j++) desktop.order[j - 1U] = desktop.order[j];
             desktop.order[desktop.window_count - 1U] = pid;
             desktop.focus = pid;
+            taskbar_show(pid);
             desktop.dirty = 1;
             return;
         }
@@ -312,15 +321,60 @@ static void toggle_maximize(GuiWindow* window) {
     desktop.dirty = 1;
 }
 
-static uint32_t free_window_slot(void) {
-    for (uint32_t i = 0U; i < GUI_WINDOW_MAX; i++)
-        if (desktop.windows[i].pid == 0U) return i;
-    return GUI_WINDOW_MAX;
+static size_t window_index_pages(uint32_t capacity) {
+    return ((size_t)capacity * (sizeof(GuiWindow*) + 2U * sizeof(uint32_t))
+        + GUI_PAGE_SIZE - 1U) / GUI_PAGE_SIZE;
+}
+
+static uint32_t allocate_window_slot(void) {
+    uint32_t slot = 0U;
+    while (slot < desktop.window_capacity && desktop.windows[slot] != 0) slot++;
+    if (slot == desktop.window_capacity) {
+        uint32_t capacity = desktop.window_capacity == 0U ? 4U : desktop.window_capacity * 2U;
+        if (capacity < desktop.window_capacity
+            || capacity > UINT32_MAX / (sizeof(GuiWindow*) + 2U * sizeof(uint32_t))) {
+            ERROR_LOG("desktop window index capacity exhausted");
+            return UINT32_MAX;
+        }
+        GuiWindow** windows = pmm_alloc_pages_below(window_index_pages(capacity),
+            PAGING_KERNEL_IDENTITY_LIMIT);
+        if (windows == 0) {
+            ERROR_LOG("desktop window index allocation failed");
+            return UINT32_MAX;
+        }
+        uint32_t* order = (uint32_t*)(windows + capacity);
+        uint32_t* taskbar_order = order + capacity;
+        for (uint32_t i = 0U; i < capacity; i++) {
+            windows[i] = i < desktop.window_capacity ? desktop.windows[i] : 0;
+            order[i] = i < desktop.window_count ? desktop.order[i] : 0U;
+            taskbar_order[i] = i < desktop.window_count ? desktop.taskbar_order[i] : 0U;
+        }
+        if (desktop.windows != 0)
+            pmm_free_pages(desktop.windows, window_index_pages(desktop.window_capacity));
+        desktop.windows = windows;
+        desktop.order = order;
+        desktop.taskbar_order = taskbar_order;
+        desktop.window_capacity = capacity;
+    }
+    GuiWindow* window = pmm_alloc_pages_below((sizeof(*window) + GUI_PAGE_SIZE - 1U) / GUI_PAGE_SIZE,
+        PAGING_KERNEL_IDENTITY_LIMIT);
+    if (window == 0) {
+        ERROR_LOG("desktop window allocation failed");
+        return UINT32_MAX;
+    }
+    memset(window, 0, sizeof(*window));
+    desktop.windows[slot] = window;
+    return slot;
+}
+
+static void release_window_slot(uint32_t slot) {
+    pmm_free_pages(desktop.windows[slot], (sizeof(GuiWindow) + GUI_PAGE_SIZE - 1U) / GUI_PAGE_SIZE);
+    desktop.windows[slot] = 0;
 }
 
 static void attach_window(uint32_t slot, uint32_t pid, const char* name, uint32_t length,
     int is_ide, const char* argument, GuiVmWindow* vm) {
-    GuiWindow* window = &desktop.windows[slot];
+    GuiWindow* window = desktop.windows[slot];
     memset(window, 0, sizeof(*window));
     window->pid = pid;
     window->vm = vm;
@@ -350,13 +404,19 @@ static void attach_window(uint32_t slot, uint32_t pid, const char* name, uint32_
 
 static uint32_t open_gui_vm(const uint8_t* image, uint32_t size, const char* name, uint32_t length,
     const char* package, uint32_t owner) {
-    uint32_t slot = free_window_slot();
-    if (slot == GUI_WINDOW_MAX || size > BCVM_GUI_IMAGE_MAX
-        || !bytecode_vm_gui_valid_image(image, size)) {
-        ERROR_LOG("desktop could not start GUI bytecode: no free window or invalid image");
+    if (size > BCVM_GUI_IMAGE_MAX || !bytecode_vm_gui_valid_image(image, size)) {
+        ERROR_LOG("desktop could not start GUI bytecode: invalid image");
         return 0U;
     }
-    GuiVmWindow* vm = &gui_vms[slot];
+    uint32_t slot = allocate_window_slot();
+    if (slot == UINT32_MAX) return 0U;
+    GuiVmWindow* vm = pmm_alloc_pages_below((sizeof(*vm) + GUI_PAGE_SIZE - 1U) / GUI_PAGE_SIZE,
+        PAGING_KERNEL_IDENTITY_LIMIT);
+    if (vm == 0) {
+        ERROR_LOG("desktop GUI application allocation failed");
+        release_window_slot(slot);
+        return 0U;
+    }
     memset(&vm->ui, 0, sizeof(vm->ui));
     vm->owner = owner;
     vm->resumed = 0;
@@ -364,23 +424,29 @@ static uint32_t open_gui_vm(const uint8_t* image, uint32_t size, const char* nam
     vm->package[0] = '\0';
     if (package != 0) copy_text(vm->package, package, sizeof(vm->package));
     memcpy(vm->image, image, size);
-    uint32_t pid;
+    uint32_t pid, first_pid = next_gui_pid;
     do {
         pid = next_gui_pid++;
         if (next_gui_pid == 0U) next_gui_pid = PROCESS_PID_LIMIT;
+        if (find_window(pid) != 0 && next_gui_pid == first_pid) {
+            ERROR_LOG("desktop GUI identifier space exhausted");
+            pmm_free_pages(vm, (sizeof(*vm) + GUI_PAGE_SIZE - 1U) / GUI_PAGE_SIZE);
+            release_window_slot(slot);
+            return 0U;
+        }
     } while (find_window(pid) != 0);
     attach_window(slot, pid, name, length, 0, 0, vm);
     if (package != 0 && package[0] != '\0')
-        read_item_icon(&desktop.windows[slot].taskbar_icon, package);
+        read_item_icon(&desktop.windows[slot]->taskbar_icon, package);
     return pid;
 }
 
 static int open_app_path(const char* path, const char* argument) {
     int is_ide = strcmp(path, IDE_APP_PATH) == 0;
     if (is_ide) {
-        for (uint32_t i = 0U; i < GUI_WINDOW_MAX; i++) {
-            if (desktop.windows[i].pid != 0U && desktop.windows[i].is_ide) {
-                focus_window(desktop.windows[i].pid);
+        for (uint32_t i = 0U; i < desktop.window_capacity; i++) {
+            if (desktop.windows[i] != 0 && desktop.windows[i]->is_ide) {
+                focus_window(desktop.windows[i]->pid);
                 return 0;
             }
         }
@@ -388,21 +454,24 @@ static int open_app_path(const char* path, const char* argument) {
     const char* name = ide_leaf(path);
     uint32_t length = 0U;
     while (name[length] != '\0' && name[length] != '.' && length + 1U < GUI_APP_ID_MAX) length++;
-    uint32_t slot = free_window_slot(), pid;
+    uint32_t slot, pid;
     app_loader_image_t image;
-    if (length == 0U || slot == GUI_WINDOW_MAX || app_loader_load_image(path, &image) != 0) {
+    if (length == 0U || app_loader_load_image(path, &image) != 0) {
         ERROR_LOG("desktop could not load GUI application");
         return -1;
     }
     if (image.header.flags == PRISM_APP_FLAGS_GUI_VM && image.entry_offset == 0U && argument == 0)
         return open_gui_vm(image.image, image.image_size, name, length, path, 0U) != 0U ? 0 : -1;
+    slot = allocate_window_slot();
+    if (slot == UINT32_MAX) return -1;
     if (image.header.flags != PRISM_APP_FLAG_GUI
         || process_create(image.image, image.image_size, image.entry_offset, &pid) != 0) {
         ERROR_LOG("desktop could not start GUI application");
+        release_window_slot(slot);
         return -1;
     }
     attach_window(slot, pid, name, length, is_ide, argument, 0);
-    read_item_icon(&desktop.windows[slot].taskbar_icon, path);
+    read_item_icon(&desktop.windows[slot]->taskbar_icon, path);
     return 0;
 }
 
@@ -433,7 +502,7 @@ static int close_window(uint32_t pid) {
     GuiWindow* window = find_window(pid);
     if (window == 0 || (window->vm == 0 && process_kill(pid) != 0)) return -1;
     if (window->vm != 0) {
-        bytecode_vm_gui_discard((uint32_t)(window - desktop.windows));
+        bytecode_vm_gui_discard(pid);
         if (ide_gui_pid == pid) {
             ide_gui_pid = 0U;
             ide_preview.state = window->vm->ui.state >= BCVM_PREVIEW_EXITED
@@ -463,7 +532,14 @@ static int close_window(uint32_t pid) {
             break;
         }
     }
-    memset(window, 0, sizeof(*window));
+    if (window->vm != 0)
+        pmm_free_pages(window->vm, (sizeof(GuiVmWindow) + GUI_PAGE_SIZE - 1U) / GUI_PAGE_SIZE);
+    for (uint32_t i = 0U; i < desktop.window_capacity; i++) {
+        if (desktop.windows[i] == window) {
+            release_window_slot(i);
+            break;
+        }
+    }
     if (desktop.focus == pid) desktop.focus = top_visible_window();
     if (desktop.title_click_pid == pid) desktop.title_click_pid = 0U;
     if (desktop.capture_pid == pid) {
@@ -751,11 +827,12 @@ static void tick_ide_run(void) {
 }
 
 static void tick_gui_windows(void) {
-    for (uint32_t i = 0U; i < GUI_WINDOW_MAX; i++) {
-        GuiWindow* window = &desktop.windows[i];
+    for (uint32_t i = 0U; i < desktop.window_capacity; i++) {
+        GuiWindow* window = desktop.windows[i];
+        if (window == 0) continue;
         GuiVmWindow* vm = window->vm;
         if (vm == 0) continue;
-        bytecode_vm_gui_slice(i, vm->image, vm->image_size, vm->package[0] != '\0' ? vm->package : 0,
+        bytecode_vm_gui_slice(window->pid, vm->image, vm->image_size, vm->package[0] != '\0' ? vm->package : 0,
             &vm->ui, vm->resumed);
         vm->resumed = 1;
         if (vm->ui.state >= BCVM_PREVIEW_EXITED) {
@@ -968,9 +1045,10 @@ static int32_t desktop_service(uint32_t pid, uint32_t operation, uint32_t addres
     if (operation == GUI_SERVICE_TASK_INFO) {
         GuiTaskInfo task;
         GuiWindow* target;
-        if (process_copy_from(pid, &task, address, sizeof(task)) != 0 || task.index >= GUI_WINDOW_MAX) return -1;
-        target = &desktop.windows[task.index];
-        if (target->pid == 0U) return -1;
+        if (process_copy_from(pid, &task, address, sizeof(task)) != 0
+            || task.index >= desktop.window_count) return -1;
+        target = find_window(desktop.taskbar_order[task.index]);
+        if (target == 0) return -1;
         task.pid = target->pid;
         copy_text(task.id, target->id, sizeof(task.id));
         copy_text(task.name, target->name, sizeof(task.name));
@@ -1068,7 +1146,11 @@ static int32_t desktop_service(uint32_t pid, uint32_t operation, uint32_t addres
         return result;
     }
     if (operation == GUI_SERVICE_DISPLAY_INFO) {
-        GuiDisplayInfo info = {desktop.width, desktop.height, desktop.display_available, desktop.theme};
+        uint32_t theme = desktop.background.setting.mode == GUI_BACKGROUND_COLOR
+            && desktop.background.setting.color == BACKGROUND_DARK ? 0U
+            : desktop.background.setting.mode == GUI_BACKGROUND_COLOR
+                && desktop.background.setting.color == BACKGROUND_BLUE ? 1U : 2U;
+        GuiDisplayInfo info = {desktop.width, desktop.height, desktop.display_available, theme};
         return process_copy_to(pid, address, &info, sizeof(info));
     }
     if (operation == GUI_SERVICE_DISPLAY_SET) {
@@ -1084,8 +1166,20 @@ static int32_t desktop_service(uint32_t pid, uint32_t operation, uint32_t addres
     }
     if (operation == GUI_SERVICE_THEME_SET) {
         if (extra > 1U) return -1;
-        desktop.theme = extra;
-        desktop.background = extra ? BACKGROUND_BLUE : BACKGROUND_DARK;
+        desktop_background_destroy(&desktop.background);
+        desktop.background.setting.mode = GUI_BACKGROUND_COLOR;
+        desktop.background.setting.color = extra ? BACKGROUND_BLUE : BACKGROUND_DARK;
+        desktop.background.setting.path[0] = '\0';
+        desktop.dirty = 1;
+        return 0;
+    }
+    if (operation == GUI_SERVICE_BACKGROUND_GET)
+        return process_copy_to(pid, address, &desktop.background.setting, sizeof(GuiBackground));
+    if (operation == GUI_SERVICE_BACKGROUND_SET) {
+        GuiBackground setting;
+        if (process_copy_from(pid, &setting, address, sizeof(setting)) != 0
+            || desktop_background_set(&desktop.background, &setting, desktop.width, desktop.height) != 0)
+            return -1;
         desktop.dirty = 1;
         return 0;
     }
@@ -1140,6 +1234,7 @@ static void draw_icon(uint32_t index) {
         console_fill_rgb_rect(x + 36U, y + 21U, 24U, 3U, 0x40556BU);
     }
     console_set_rgb_clip(x, y + 50U, DESKTOP_CELL_WIDTH, 22U);
+    draw_text(item->name, x + 4U, y + 52U, 12U, 0x000000U);
     draw_text(item->name, x + 3U, y + 51U, 12U, DESKTOP_TEXT);
     console_reset_rgb_clip();
 }
@@ -1389,13 +1484,47 @@ static void invert_cursor(uint32_t x, uint32_t y, int text) {
     }
 }
 
+static uint32_t taskbar_visible_count(void) {
+    uint32_t available = desktop.width > TASKBAR_LAUNCHER_WIDTH
+        ? desktop.width - TASKBAR_LAUNCHER_WIDTH : 0U;
+    if (desktop.window_count == 0U) return 0U;
+    if (available / TASKBAR_MIN_TAB_WIDTH >= desktop.window_count
+        || available <= 2U * TASKBAR_SCROLL_WIDTH)
+        return desktop.window_count;
+    available -= 2U * TASKBAR_SCROLL_WIDTH;
+    uint32_t count = available / TASKBAR_MIN_TAB_WIDTH;
+    return count == 0U ? 1U : count;
+}
+
+static void taskbar_clamp(void) {
+    uint32_t count = taskbar_visible_count();
+    uint32_t max_first = desktop.window_count - count;
+    if (desktop.taskbar_first > max_first) desktop.taskbar_first = max_first;
+}
+
+static void taskbar_show(uint32_t pid) {
+    uint32_t count = taskbar_visible_count();
+    taskbar_clamp();
+    for (uint32_t i = 0U; i < desktop.window_count; i++) {
+        if (desktop.taskbar_order[i] != pid) continue;
+        if (i < desktop.taskbar_first) desktop.taskbar_first = i;
+        else if (count != 0U && i - desktop.taskbar_first >= count)
+            desktop.taskbar_first = i - count + 1U;
+        return;
+    }
+}
+
 static int taskbar_tab_rect(uint32_t index, uint32_t* x, uint32_t* width) {
-    uint32_t available;
+    uint32_t available, count;
     if (index >= desktop.window_count || desktop.width <= TASKBAR_LAUNCHER_WIDTH) return 0;
+    count = taskbar_visible_count();
+    taskbar_clamp();
+    if (index < desktop.taskbar_first || index - desktop.taskbar_first >= count) return 0;
     available = desktop.width - TASKBAR_LAUNCHER_WIDTH;
-    *width = available / desktop.window_count;
+    if (count < desktop.window_count) available -= 2U * TASKBAR_SCROLL_WIDTH;
+    *width = available / count;
     if (*width == 0U) return 0;
-    *x = TASKBAR_LAUNCHER_WIDTH + index * *width;
+    *x = TASKBAR_LAUNCHER_WIDTH + (index - desktop.taskbar_first) * *width;
     return 1;
 }
 
@@ -1416,7 +1545,7 @@ static void draw_taskbar_app_icon(const GuiWindow* window, uint32_t x, uint32_t 
 
 static void draw_desktop(void) {
     console_reset_rgb_clip();
-    console_fill_rgb_rect(0U, 0U, desktop.width, desktop.height, desktop.background);
+    desktop_background_draw(&desktop.background, desktop.width, desktop.height);
     for (uint32_t i = 0U; i < desktop.item_count; i++) draw_icon(i);
     for (uint32_t i = 0U; i < desktop.window_count; i++) {
         GuiWindow* window = find_window(desktop.order[i]);
@@ -1426,6 +1555,7 @@ static void draw_desktop(void) {
         uint32_t reserved = desktop.width > 264U && desktop.item_total > desktop.page_size ? 264U : 0U;
         console_set_rgb_clip(0U, desktop.height - 22U,
             desktop.width > reserved ? desktop.width - reserved : 0U, 22U);
+        draw_text(desktop.status, 13U, desktop.height - 19U, 14U, 0x000000U);
         draw_text(desktop.status, 12U, desktop.height - 20U, 14U, DESKTOP_TEXT);
         console_reset_rgb_clip();
         if (desktop.width > 264U && desktop.item_total > desktop.page_size) {
@@ -1438,13 +1568,10 @@ static void draw_desktop(void) {
         desktop.capture_kind == CAPTURE_LAUNCHER && capture_hit() ? COMPONENT_PRESSED : COMPONENT_BUTTON);
     draw_text("P", 16U, 4U, 16U, DESKTOP_TEXT);
     if (desktop.window_count != 0U) {
-        uint32_t available = desktop.width > TASKBAR_LAUNCHER_WIDTH
-            ? desktop.width - TASKBAR_LAUNCHER_WIDTH : 0U;
-        uint32_t tab_width = available / desktop.window_count;
         for (uint32_t i = 0U; i < desktop.window_count; i++) {
             GuiWindow* window = find_window(desktop.taskbar_order[i]);
-            uint32_t x = TASKBAR_LAUNCHER_WIDTH + i * tab_width;
-            if (window == 0 || tab_width == 0U) continue;
+            uint32_t x, tab_width;
+            if (window == 0 || !taskbar_tab_rect(i, &x, &tab_width)) continue;
             console_fill_rgb_rect(x + 2U, 3U, tab_width > 4U ? tab_width - 4U : 1U, 22U,
                 desktop.capture_kind == CAPTURE_TASKBAR_APP
                     && desktop.capture_pid == window->pid && capture_hit()
@@ -1455,6 +1582,12 @@ static void draw_desktop(void) {
                 draw_text(window->name, x + 25U, 5U, 13U, DESKTOP_TEXT);
             }
             console_reset_rgb_clip();
+        }
+        if (taskbar_visible_count() < desktop.window_count) {
+            uint32_t x = desktop.width - 2U * TASKBAR_SCROLL_WIDTH;
+            console_fill_rgb_rect(x, 3U, 2U * TASKBAR_SCROLL_WIDTH, 22U, COMPONENT_BUTTON);
+            draw_text("<", x + 7U, 5U, 13U, DESKTOP_TEXT);
+            draw_text(">", x + TASKBAR_SCROLL_WIDTH + 7U, 5U, 13U, DESKTOP_TEXT);
         }
     }
     if (desktop.menu_open) {
@@ -1558,13 +1691,19 @@ static int text_cursor_at(uint32_t x, uint32_t y) {
 
 static void back_to_console(void) {
     uint32_t i = 0U;
-    while (i < GUI_WINDOW_MAX && (desktop.windows[i].pid == 0U || !desktop.windows[i].close_events)) i++;
-    if (i == GUI_WINDOW_MAX) desktop.console_requested = 1;
+    while (i < desktop.window_capacity && (desktop.windows[i] == 0 || !desktop.windows[i]->close_events)) i++;
+    if (i == desktop.window_capacity) desktop.console_requested = 1;
     else set_status("Close PrismIDE before switching to the console.");
 }
 
 static int capture_hit(void) {
     GuiWindow* window;
+    if (desktop.capture_kind == CAPTURE_TASKBAR_PREV || desktop.capture_kind == CAPTURE_TASKBAR_NEXT) {
+        if (taskbar_visible_count() >= desktop.window_count) return 0;
+        uint32_t x = desktop.width - 2U * TASKBAR_SCROLL_WIDTH;
+        if (desktop.capture_kind == CAPTURE_TASKBAR_NEXT) x += TASKBAR_SCROLL_WIDTH;
+        return in_rect(desktop.cursor_x, desktop.cursor_y, x, 3U, TASKBAR_SCROLL_WIDTH, 22U);
+    }
     if (desktop.capture_kind == CAPTURE_LAUNCHER)
         return in_rect(desktop.cursor_x, desktop.cursor_y, 4U, 3U, 34U, 22U);
     if (desktop.capture_kind >= CAPTURE_MENU_CONSOLE
@@ -1617,6 +1756,13 @@ static void mouse_press(void) {
     if (desktop.cursor_y < TASKBAR_HEIGHT) {
         if (in_rect(desktop.cursor_x, desktop.cursor_y, 4U, 3U, 34U, 22U)) {
             desktop.capture_kind = CAPTURE_LAUNCHER;
+            return;
+        }
+        if (taskbar_visible_count() < desktop.window_count
+            && desktop.cursor_x >= desktop.width - 2U * TASKBAR_SCROLL_WIDTH
+            && desktop.cursor_y >= 3U && desktop.cursor_y < 25U) {
+            desktop.capture_kind = desktop.cursor_x < desktop.width - TASKBAR_SCROLL_WIDTH
+                ? CAPTURE_TASKBAR_PREV : CAPTURE_TASKBAR_NEXT;
             return;
         }
         for (uint32_t i = 0U; i < desktop.window_count; i++) {
@@ -1701,6 +1847,17 @@ static int release_taskbar(void) {
         if (capture_hit() && window != 0) {
             if (!window->minimized && desktop.focus == window->pid) minimize_window(window);
             else focus_window(window->pid);
+        }
+    } else if (desktop.capture_kind == CAPTURE_TASKBAR_PREV
+        || desktop.capture_kind == CAPTURE_TASKBAR_NEXT) {
+        if (capture_hit()) {
+            taskbar_clamp();
+            if (desktop.capture_kind == CAPTURE_TASKBAR_PREV && desktop.taskbar_first > 0U)
+                desktop.taskbar_first--;
+            else if (desktop.capture_kind == CAPTURE_TASKBAR_NEXT
+                && desktop.taskbar_first + taskbar_visible_count() < desktop.window_count)
+                desktop.taskbar_first++;
+            desktop.dirty = 1;
         }
     } else if (desktop.capture_kind == CAPTURE_MENU_CONSOLE) {
         if (capture_hit()) {
@@ -1899,19 +2056,20 @@ static void apply_display_request(void) {
         || bochs_display_set_mode(desktop.pending_width, desktop.pending_height) == 0) {
         desktop.width = desktop.pending_width;
         desktop.height = desktop.pending_height;
+        int background_failed = desktop_background_resize(&desktop.background, desktop.width, desktop.height) != 0;
         desktop.item_offset = 0U;
         (void)reload_desktop();
         if (desktop.cursor_x >= desktop.width) desktop.cursor_x = desktop.width - 1U;
         if (desktop.cursor_y >= desktop.height) desktop.cursor_y = desktop.height - 1U;
-        for (uint32_t i = 0U; i < GUI_WINDOW_MAX; i++) {
-            GuiWindow* window = &desktop.windows[i];
-            if (window->pid == 0U) continue;
+        for (uint32_t i = 0U; i < desktop.window_capacity; i++) {
+            GuiWindow* window = desktop.windows[i];
+            if (window == 0 || window->pid == 0U) continue;
             fit_display_window(window);
         }
         desktop.capture_kind = CAPTURE_NONE;
         desktop.dragging = 0;
         console_set_cursor_visible(0);
-        set_status("Resolution changed.");
+        set_status(background_failed ? "Resolution changed; wallpaper reload failed." : "Resolution changed.");
         if (requester != 0) (void)send_event(requester, (GuiEvent){GUI_EVENT_REFRESH, 0U, 0, 0, 0U});
     } else {
         set_status("Resolution change failed; previous mode restored.");
@@ -1929,8 +2087,7 @@ int gui_desktop_run(void) {
     memset(&desktop, 0, sizeof(desktop));
     desktop.width = console_get_framebuffer_width();
     desktop.height = console_get_framebuffer_height();
-    desktop.theme = 1U;
-    desktop.background = BACKGROUND_BLUE;
+    desktop_background_init(&desktop.background);
     desktop.display_available = (uint32_t)bochs_display_available();
     if (desktop.width == 0U || desktop.height == 0U
         || ttf_font_init(&desktop.font, font_start, (uint32_t)(font_end - font_start)) != 0) {
@@ -1950,8 +2107,11 @@ int gui_desktop_run(void) {
         console_set_color(COLOR_WHITE, COLOR_BLACK);
         console_clear();
         console_set_cursor_visible(1);
+        desktop_background_destroy(&desktop.background);
         return -1;
     }
+    if (desktop_background_load(&desktop.background, desktop.width, desktop.height) < 0)
+        set_status("Could not load saved desktop background.");
     process_set_service_handler(desktop_service);
     draw_desktop();
     DEBUG_LOG("desktop ready");
@@ -1986,10 +2146,10 @@ int gui_desktop_run(void) {
             tick_ide_run();
             tick_gui_windows();
             apply_display_request();
-            for (uint32_t i = 0U; i < GUI_WINDOW_MAX; i++) {
-                GuiWindow* window = &desktop.windows[i];
+            for (uint32_t i = 0U; i < desktop.window_capacity; i++) {
+                GuiWindow* window = desktop.windows[i];
                 ProcessInfo info;
-                if (window->pid != 0U && window->vm == 0 && (window->closing
+                if (window != 0 && window->pid != 0U && window->vm == 0 && (window->closing
                     || (process_get_info(window->pid, &info) == 0 && info.state == PROCESS_EXITED))) {
                     if (!window->closing) set_status("Application exited.");
                     if (close_window(window->pid) != 0) ERROR_LOG("desktop could not release an application");
@@ -2019,7 +2179,15 @@ int gui_desktop_run(void) {
             break;
         }
     }
+    if (!cleanup_failed && desktop.windows != 0) {
+        pmm_free_pages(desktop.windows, window_index_pages(desktop.window_capacity));
+        desktop.windows = 0;
+        desktop.order = 0;
+        desktop.taskbar_order = 0;
+        desktop.window_capacity = 0U;
+    }
     process_set_service_handler(0);
+    desktop_background_destroy(&desktop.background);
     console_reset_rgb_clip();
     console_end_buffering();
     console_set_color(COLOR_WHITE, COLOR_BLACK);

@@ -12,10 +12,10 @@
 #define PROCESS_IMAGE_MAX (64U * 1024U)
 #define PROCESS_USER_STACK_PAGES 4U
 #define PROCESS_KERNEL_STACK_PAGES 2U
-#define PROCESS_PHYSICAL_LIMIT 0x04000000ULL
+#define PROCESS_PHYSICAL_LIMIT PAGING_KERNEL_IDENTITY_LIMIT
 #define PROCESS_STACK_BASE (PROCESS_DATA_ADDRESS + PAGE_SIZE)
 
-typedef struct {
+typedef struct Process {
     ProcessInfo info;
     paging_user_space_t space;
     user_mode_context_t mode;
@@ -29,11 +29,13 @@ typedef struct {
     uint32_t image_pages;
     uint32_t entry;
     uint8_t has_space;
+    struct Process* next;
 } Process;
 
-static Process processes[PROCESS_MAX];
+static Process* processes;
+static Process* last_process;
 static uint32_t next_pid = 1U;
-static uint32_t schedule_cursor;
+static Process* schedule_cursor;
 static int expected_test_fault;
 static ProcessServiceHandler service_handler;
 
@@ -62,8 +64,8 @@ static void release_resources(Process* process) {
 }
 
 static Process* find_process(uint32_t pid) {
-    for (uint32_t i = 0U; i < PROCESS_MAX; i++) {
-        if (processes[i].info.state != PROCESS_FREE && processes[i].info.pid == pid) return &processes[i];
+    for (Process* process = processes; process != 0; process = process->next) {
+        if (process->info.pid == pid) return process;
     }
     return 0;
 }
@@ -88,14 +90,10 @@ int process_create(const uint8_t* image, uint32_t size, uint32_t entry_offset, u
         ERROR_LOG("process image exceeds the user address space");
         return -1;
     }
-    for (uint32_t i = 0U; i < PROCESS_MAX; i++) {
-        if (processes[i].info.state == PROCESS_FREE) {
-            process = &processes[i];
-            break;
-        }
-    }
+    process = pmm_alloc_pages_below((sizeof(*process) + PAGE_SIZE - 1U) / PAGE_SIZE,
+        PROCESS_PHYSICAL_LIMIT);
     if (process == 0) {
-        ERROR_LOG("process limit reached");
+        ERROR_LOG("process metadata allocation failed");
         return -1;
     }
     zero_bytes(process, sizeof(*process));
@@ -109,6 +107,7 @@ int process_create(const uint8_t* image, uint32_t size, uint32_t entry_offset, u
         || process->kernel_stack == 0 || paging_user_space_create(&process->space) != 0) {
         ERROR_LOG("process allocation failed");
         release_resources(process);
+        pmm_free_pages(process, (sizeof(*process) + PAGE_SIZE - 1U) / PAGE_SIZE);
         return -1;
     }
     process->has_space = 1U;
@@ -131,22 +130,33 @@ int process_create(const uint8_t* image, uint32_t size, uint32_t entry_offset, u
         if (paging_user_space_map(&process->space, PROCESS_STACK_BASE + i * PAGE_SIZE,
                 (uint32_t)(uintptr_t)process->user_stack + i * PAGE_SIZE, PAGING_FLAG_READ_WRITE) != 0) goto map_failed;
     }
-    for (;;) {
-        if (next_pid >= PROCESS_PID_LIMIT) next_pid = 1U;
-        if (find_process(next_pid) == 0) break;
-        next_pid++;
+    if (next_pid == 0U || next_pid >= PROCESS_PID_LIMIT) next_pid = 1U;
+    uint32_t first_pid = next_pid;
+    while (find_process(next_pid) != 0) {
+        if (++next_pid >= PROCESS_PID_LIMIT) next_pid = 1U;
+        if (next_pid == first_pid) {
+            ERROR_LOG("process identifier space exhausted");
+            release_resources(process);
+            pmm_free_pages(process, (sizeof(*process) + PAGE_SIZE - 1U) / PAGE_SIZE);
+            return -1;
+        }
     }
     process->info.pid = next_pid++;
     process->info.state = PROCESS_READY;
     process->entry = PROCESS_IMAGE_ADDRESS + entry_offset;
     process->mode.process_enabled = 1U;
     process->mode.process_id = process->info.pid;
+    if (last_process != 0) last_process->next = process;
+    else processes = process;
+    last_process = process;
+    if (schedule_cursor == 0) schedule_cursor = process;
     *pid = process->info.pid;
     return 0;
 
 map_failed:
     ERROR_LOG("process address-space mapping failed");
     release_resources(process);
+    pmm_free_pages(process, (sizeof(*process) + PAGE_SIZE - 1U) / PAGE_SIZE);
     return -1;
 }
 
@@ -158,8 +168,14 @@ int process_get_info(uint32_t pid, ProcessInfo* info) {
 }
 
 int process_get_info_at(uint32_t index, ProcessInfo* info) {
-    if (index >= PROCESS_MAX || info == 0 || processes[index].info.state == PROCESS_FREE) return -1;
-    *info = processes[index].info;
+    Process* process = processes;
+    if (info == 0) return -1;
+    while (process != 0 && index != 0U) {
+        process = process->next;
+        index--;
+    }
+    if (process == 0) return -1;
+    *info = process->info;
     return 0;
 }
 
@@ -225,6 +241,7 @@ volume_context_t* process_volume_context(uint32_t pid) {
 
 int process_kill(uint32_t pid) {
     Process* process = find_process(pid);
+    Process** link;
     if (process == 0 || process->info.state == PROCESS_RUNNING) return -1;
     if (terminal_session_close_owner(pid) != 0) {
         ERROR_LOG("could not close owned terminal sessions");
@@ -232,16 +249,26 @@ int process_kill(uint32_t pid) {
     }
     pty_close_process(pid);
     release_resources(process);
-    zero_bytes(process, sizeof(*process));
+    link = &processes;
+    while (*link != process) link = &(*link)->next;
+    *link = process->next;
+    if (schedule_cursor == process) schedule_cursor = process->next != 0 ? process->next : processes;
+    if (last_process == process) {
+        last_process = processes;
+        while (last_process != 0 && last_process->next != 0) last_process = last_process->next;
+    }
+    pmm_free_pages(process, (sizeof(*process) + PAGE_SIZE - 1U) / PAGE_SIZE);
     return 0;
 }
 
 int process_schedule(void) {
-    for (uint32_t i = 0U; i < PROCESS_MAX; i++) {
-        Process* process = &processes[schedule_cursor];
+    Process* start = schedule_cursor;
+    if (start == 0) return 0;
+    do {
+        Process* process = schedule_cursor;
         int status;
         uint32_t previous_cr0;
-        schedule_cursor = (schedule_cursor + 1U) % PROCESS_MAX;
+        schedule_cursor = process->next != 0 ? process->next : processes;
         if (process->info.state != PROCESS_READY) continue;
         if (paging_user_space_activate(&process->space) != 0) {
             ERROR_LOG("process address space activation failed");
@@ -280,8 +307,74 @@ int process_schedule(void) {
             process->info.state = PROCESS_EXITED;
         }
         return 1;
-    }
+    } while (schedule_cursor != start);
     return 0;
+}
+
+static int process_many_self_test(const uint8_t* image, uint32_t size) {
+    uint32_t pids[24] = {0};
+    ProcessInfo info;
+    paging_user_space_t stale_space;
+    int result = -1;
+    for (uint32_t i = 0U; i < 24U; i++) {
+        if (process_create(image, size, 0U, &pids[i]) != 0
+            || process_get_info_at(i, &info) != 0 || info.pid != pids[i]) goto done;
+    }
+    if (process_get_info_at(24U, &info) == 0) goto done;
+    for (uint32_t i = 0U; i < 24U; i++) {
+        if (process_schedule() != 1 || process_get_info(pids[i], &info) != 0
+            || info.state != PROCESS_READY || find_process(pids[i])->mode.suspended == 0U) goto done;
+    }
+    stale_space = find_process(pids[9])->space;
+    if (process_kill(pids[0]) != 0 || process_kill(pids[9]) != 0
+        || process_kill(pids[23]) != 0) goto done;
+    pids[0] = pids[9] = pids[23] = 0U;
+    for (uint32_t i = 0U; i < 21U; i++) {
+        if (process_schedule() != 1) goto done;
+    }
+    if (process_schedule() != 0) goto done;
+    for (uint32_t i = 0U; i < 24U; i++) {
+        if (pids[i] != 0U
+            && (process_get_info(pids[i], &info) != 0
+                || info.state != PROCESS_EXITED || info.exit_status != 43)) goto done;
+    }
+    if (process_create(image, size, 0U, &pids[9]) != 0
+        || find_process(pids[9])->space.slot == stale_space.slot) goto done;
+    if (paging_user_space_activate(&stale_space) == 0) {
+        paging_kernel_space_activate();
+        goto done;
+    }
+    result = 0;
+done:
+    for (uint32_t i = 0U; i < 24U; i++) {
+        if (pids[i] != 0U && find_process(pids[i]) != 0
+            && process_kill(pids[i]) != 0) result = -1;
+    }
+    return result;
+}
+
+static int process_high_memory_self_test(const uint8_t* image, uint32_t size) {
+    const uint32_t reserve_pages = 0x04000000U / PAGE_SIZE;
+    uint32_t pid = 0U;
+    ProcessInfo info;
+    int result = -1;
+    if (pmm_get_stats()->free_pages < reserve_pages + 512U) return 0;
+    void* reserve = pmm_alloc_pages_below(reserve_pages, PROCESS_PHYSICAL_LIMIT);
+    if (reserve == 0) {
+        WARNING_LOG("process high-memory self-test skipped: no contiguous reservation");
+        return 0;
+    }
+    if (process_create(image, size, 0U, &pid) != 0
+        || (uintptr_t)find_process(pid)->image < 0x04000000U
+        || process_schedule() != 1 || process_schedule() != 1
+        || process_get_info(pid, &info) != 0
+        || info.state != PROCESS_EXITED || info.exit_status != 43) goto done;
+    result = 0;
+done:
+    if (pid != 0U && process_kill(pid) != 0) result = -1;
+    pmm_free_pages(reserve, reserve_pages);
+    if (result == 0) DEBUG_LOG("process high-memory self-test passed");
+    return result;
 }
 
 int process_self_test(void) {
@@ -371,7 +464,7 @@ int process_self_test(void) {
     *request = (PtyRequest){0U, PROCESS_DATA_ADDRESS + 64U, 2U, 0U, 0U};
     ((uint8_t*)first->data)[64] = 'O';
     ((uint8_t*)first->data)[65] = 'K';
-    for (uint32_t attempt = 0U; attempt < PROCESS_MAX && first->info.state != PROCESS_EXITED; attempt++) {
+    for (uint32_t attempt = 0U; attempt < 4U && first->info.state != PROCESS_EXITED; attempt++) {
         if (process_schedule() != 1) goto done;
     }
     if (process_get_info(a, &info) != 0 || info.state != PROCESS_EXITED || info.exit_status != 2
@@ -401,6 +494,10 @@ int process_self_test(void) {
     if (process_create(heap_invalid, sizeof(heap_invalid), 0U, &a) != 0
         || process_schedule() != 1 || process_get_info(a, &info) != 0
         || info.state != PROCESS_EXITED || info.exit_status != -1) goto done;
+    if (process_kill(a) != 0) goto done;
+    a = 0U;
+    if (process_many_self_test(yield_program, sizeof(yield_program)) != 0) goto done;
+    if (process_high_memory_self_test(yield_program, sizeof(yield_program)) != 0) goto done;
     result = 0;
 done:
     expected_test_fault = 0;

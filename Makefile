@@ -147,6 +147,7 @@ $(BUILD)/bytecode_vm.o \
 $(BUILD)/application_data.o \
 $(BUILD)/application_gui.o \
 $(BUILD)/gui_desktop.o \
+$(BUILD)/desktop_background.o \
 $(BUILD)/ide_model.o \
 $(BUILD)/gui_cells.o \
 $(BUILD)/gui_bitmap.o \
@@ -251,8 +252,10 @@ $(BUILD)/user_mode.o $(BUILD)/filesystem_service.o: src/platform/filesystem_prot
 $(BUILD)/blockdev.o $(BUILD)/partition_manager.o $(BUILD)/fat32.o $(BUILD)/vfs.o $(BUILD)/volume_context.o \
 $(BUILD)/process.o $(BUILD)/filesystem_service.o: src/filesystem/volume_context.h src/filesystem/blockdev.h \
 	src/filesystem/fat32/fat32.h src/filesystem/partition_manager.h
-$(BUILD)/gui_desktop.o $(BUILD)/gui_cells.o $(BUILD)/gui_bitmap.o: src/apps/gui_protocol.h src/apps/gui_cells.h src/apps/gui_bitmap.h
+$(BUILD)/gui_desktop.o $(BUILD)/desktop_background.o $(BUILD)/gui_cells.o $(BUILD)/gui_bitmap.o: src/apps/gui_protocol.h
+$(BUILD)/gui_desktop.o $(BUILD)/gui_cells.o $(BUILD)/gui_bitmap.o: src/apps/gui_cells.h src/apps/gui_bitmap.h
 $(BUILD)/gui_desktop.o: src/apps/ide_model.h src/apps/prismcc_runtime.h src/input/keyboard.h
+$(BUILD)/gui_desktop.o $(BUILD)/desktop_background.o: src/apps/desktop_background.h
 $(BUILD)/gui_desktop.o $(BUILD)/bytecode_vm.o: src/apps/bytecode_vm.h src/apps/bytecode_preview.h src/apps/app_format.h
 $(BUILD)/gui_desktop.o: src/platform/process.h
 $(BUILD)/gui_desktop.o $(BUILD)/bytecode_vm.o $(BUILD)/application_gui.o: src/apps/application_gui.h src/apps/gui_protocol.h
@@ -266,7 +269,7 @@ $(BUILD)/application_gui.o: src/input/keyboard.h
 $(BUILD)/application_data.o: src/filesystem/vfs.h
 $(BUILD)/app_runtime.o $(BUILD)/app_manager.o: src/apps/app_runtime.h
 $(BUILD)/keyboard.o: src/input/keyboard.h
-$(BUILD)/gui_desktop.o $(BUILD)/bmp.o: src/apps/bmp.h
+$(BUILD)/gui_desktop.o $(BUILD)/desktop_background.o $(BUILD)/bmp.o: src/apps/bmp.h
 $(BUILD)/app_manager.o $(BUILD)/terminal_session_service.o: src/apps/app_format.h
 $(BUILD)/desktop_install.o: src/apps/app_loader.h src/apps/app_format.h
 
@@ -303,7 +306,10 @@ $(BUILD)/gui_bmp_viewer.o: src/apps/bmp.h src/platform/process_client.h src/plat
 $(BUILD)/gui_bmp.o: src/apps/bmp.c src/apps/bmp.h | $(BUILD)
 	gcc $(CPPFLAGS) $(CFLAGS) -fno-asynchronous-unwind-tables -c $< -o $@
 
-$(BUILD)/gui_bmp_viewer.o $(BUILD)/gui_ide.o $(BUILD)/gui_file_dialog.o: src/apps/gui_user/file_dialog.h
+$(BUILD)/gui_bmp_viewer.o $(BUILD)/gui_ide.o $(BUILD)/gui_settings.o $(BUILD)/gui_file_dialog.o: src/apps/gui_user/file_dialog.h
+
+$(BUILD)/gui_settings.elf: $(BUILD)/gui_settings.o $(BUILD)/gui_sdk.o $(BUILD)/gui_file_dialog.o boot/gui_app.ld
+	gcc -m32 -nostdlib -no-pie -Wl,--build-id=none -T boot/gui_app.ld $(BUILD)/gui_settings.o $(BUILD)/gui_sdk.o $(BUILD)/gui_file_dialog.o -o $@
 
 $(BUILD)/gui_bmp_viewer.elf: $(BUILD)/gui_bmp_viewer.o $(BUILD)/gui_sdk.o $(BUILD)/gui_bmp.o $(BUILD)/gui_file_dialog.o boot/gui_app.ld
 	gcc -m32 -nostdlib -no-pie -Wl,--build-id=none -T boot/gui_app.ld $(BUILD)/gui_bmp_viewer.o $(BUILD)/gui_sdk.o $(BUILD)/gui_bmp.o $(BUILD)/gui_file_dialog.o -o $@
@@ -348,13 +354,13 @@ test-prismcc-diagnostic: $(BUILD)/prismcc_diagnostic_test
 	$(BUILD)/prismcc_diagnostic_test
 
 .PHONY: test-ide test-fat32-replace test-prismcc-oop test-bytecode-preview test-user-driver-validation test-user-driver-vm
-$(BUILD)/prismcc_oop_test: tests/prismcc_oop_test.c tests/bytecode_preview_test.c examples/classes_prismcc.c docs/PRISMGUI.md src/apps/prismcc_runtime.c src/apps/bytecode_vm.c src/apps/application_data.c src/apps/application_gui.c src/apps/ide_model.c src/apps/prismcc_runtime.h src/apps/bytecode_vm.h src/apps/bytecode_preview.h src/apps/app_format.h src/apps/application_gui.h src/apps/application_api.h src/apps/gui_protocol.h $(BUILD)/prism_gui_source.inc | $(BUILD)
+$(BUILD)/prismcc_oop_test: tests/prismcc_oop_test.c tests/bytecode_preview_test.c tests/host_pmm_stub.h examples/classes_prismcc.c docs/PRISMGUI.md src/apps/prismcc_runtime.c src/apps/bytecode_vm.c src/apps/application_data.c src/apps/application_gui.c src/apps/ide_model.c src/apps/prismcc_runtime.h src/apps/bytecode_vm.h src/apps/bytecode_preview.h src/apps/app_format.h src/apps/application_gui.h src/apps/application_api.h src/apps/gui_protocol.h $(BUILD)/prism_gui_source.inc | $(BUILD)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Isrc -I$(BUILD) $(filter-out tests/bytecode_preview_test.c examples/classes_prismcc.c,$(filter %.c,$^)) -Wl,--gc-sections -o $@
 
 test-prismcc-oop: $(BUILD)/prismcc_oop_test
 	$(BUILD)/prismcc_oop_test
 
-$(BUILD)/bytecode_preview_test: tests/bytecode_preview_test.c src/apps/bytecode_vm.c src/apps/application_data.c src/apps/application_gui.c src/apps/application_api.h src/apps/application_gui.h src/apps/gui_protocol.h src/apps/bytecode_vm.h src/apps/bytecode_preview.h src/apps/app_format.h | $(BUILD)
+$(BUILD)/bytecode_preview_test: tests/bytecode_preview_test.c tests/host_pmm_stub.h src/apps/bytecode_vm.c src/apps/application_data.c src/apps/application_gui.c src/apps/application_api.h src/apps/application_gui.h src/apps/gui_protocol.h src/apps/bytecode_vm.h src/apps/bytecode_preview.h src/apps/app_format.h | $(BUILD)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Isrc $(filter %.c,$^) -Wl,--gc-sections -o $@
 
 test-bytecode-preview: $(BUILD)/bytecode_preview_test
@@ -419,11 +425,32 @@ $(BUILD)/gui_bitmap_test: tests/gui_bitmap_test.c src/apps/gui_bitmap.c src/apps
 test-gui-bitmap: $(BUILD)/gui_bitmap_test
 	$(BUILD)/gui_bitmap_test
 
-$(BUILD)/gui_desktop_buttons_test: tests/gui_desktop_buttons_test.c src/apps/gui_desktop.c src/apps/gui_protocol.h src/apps/gui_icon.c src/apps/bmp.c src/apps/application_gui.c | $(BUILD)
+$(BUILD)/gui_desktop_buttons_test: tests/gui_desktop_buttons_test.c tests/host_pmm_stub.h src/apps/gui_desktop.c src/apps/desktop_background.h src/apps/gui_protocol.h src/apps/gui_icon.c src/apps/bmp.c src/apps/application_gui.c | $(BUILD)
 	$(HOST_CC) $(if $(filter Darwin,$(HOST_OS)),-arch x86_64) -std=c11 -O2 -Wall -Wextra -fno-builtin -ffunction-sections -fdata-sections -Isrc tests/gui_desktop_buttons_test.c src/apps/gui_icon.c src/apps/bmp.c src/apps/application_gui.c -Xlinker $(if $(filter Darwin,$(HOST_OS)),-dead_strip,--gc-sections) -o $@
 
 test-gui-desktop-buttons: $(BUILD)/gui_desktop_buttons_test
 	$(BUILD)/gui_desktop_buttons_test
+
+$(BUILD)/gui_task_manager_test: tests/gui_task_manager_test.c src/apps/gui_user/task_manager.c src/apps/gui_user/sdk.h src/apps/gui_protocol.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/gui_task_manager_test.c -o $@
+
+.PHONY: test-gui-task-manager
+test-gui-task-manager: $(BUILD)/gui_task_manager_test
+	$(BUILD)/gui_task_manager_test
+
+$(BUILD)/desktop_background_test: tests/desktop_background_test.c tests/host_pmm_stub.h src/apps/desktop_background.c src/apps/desktop_background.h src/apps/gui_protocol.h src/apps/bmp.c src/apps/bmp.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -fno-builtin -Isrc tests/desktop_background_test.c src/apps/desktop_background.c src/apps/bmp.c -o $@
+
+.PHONY: test-desktop-background
+test-desktop-background: $(BUILD)/desktop_background_test
+	$(BUILD)/desktop_background_test
+
+$(BUILD)/gui_settings_test: tests/gui_settings_test.c src/apps/gui_user/settings.c src/apps/gui_user/file_dialog.c src/apps/gui_user/file_dialog.h src/apps/gui_user/sdk.h src/apps/gui_protocol.h | $(BUILD)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/gui_settings_test.c src/apps/gui_user/file_dialog.c -o $@
+
+.PHONY: test-gui-settings
+test-gui-settings: $(BUILD)/gui_settings_test
+	$(BUILD)/gui_settings_test
 
 $(BUILD)/gui_file_manager_test: tests/gui_file_manager_test.c src/apps/gui_user/file_manager.c src/apps/gui_user/sdk.h src/apps/gui_protocol.h | $(BUILD)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/gui_file_manager_test.c -o $@
@@ -455,13 +482,13 @@ $(BUILD)/filesystem_service_test: tests/filesystem_service_test.c src/platform/f
 test-filesystem-service: $(BUILD)/filesystem_service_test
 	$(BUILD)/filesystem_service_test
 
-$(BUILD)/pty_test: tests/pty_test.c src/platform/pty.c src/platform/pty_service.c src/platform/pty.h src/platform/pty_protocol.h src/platform/process.h | $(BUILD)
+$(BUILD)/pty_test: tests/pty_test.c tests/host_pmm_stub.h src/platform/pty.c src/platform/pty_service.c src/platform/pty.h src/platform/pty_protocol.h src/platform/process.h | $(BUILD)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/pty_test.c src/platform/pty.c src/platform/pty_service.c -o $@
 
 test-pty: $(BUILD)/pty_test
 	$(BUILD)/pty_test
 
-$(BUILD)/terminal_session_test: tests/terminal_session_test.c src/platform/terminal_session.c src/platform/terminal_session_service.c src/platform/terminal_session.h src/platform/terminal_session_protocol.h src/platform/pty.c src/platform/pty.h src/platform/process.h | $(BUILD)
+$(BUILD)/terminal_session_test: tests/terminal_session_test.c tests/host_pmm_stub.h src/platform/terminal_session.c src/platform/terminal_session_service.c src/platform/terminal_session.h src/platform/terminal_session_protocol.h src/platform/pty.c src/platform/pty.h src/platform/process.h | $(BUILD)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Isrc tests/terminal_session_test.c src/platform/terminal_session.c src/platform/terminal_session_service.c src/platform/pty.c -o $@
 
 test-terminal-session: $(BUILD)/terminal_session_test

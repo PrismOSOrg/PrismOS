@@ -7,6 +7,7 @@
 #include "platform/pty.h"
 #include "platform/terminal_session.h"
 #include "platform/terminal_session_protocol.h"
+#include "host_pmm_stub.h"
 
 static ProcessInfo processes[32];
 static uint32_t next_pid = 1U;
@@ -79,7 +80,7 @@ static int session_call(uint32_t pid, uint32_t operation, TerminalSessionRequest
 int main(void) {
     const uint8_t program[] = {0x90U};
     uint32_t owner1, owner2, session1, session2, child1, child2, unused;
-    uint32_t occupied[PTY_MAX];
+    uint32_t occupied[12], children[12];
     uint8_t byte;
     ProcessInfo info;
     assert(process_create(program, sizeof(program), 0U, &owner1) == 0);
@@ -109,16 +110,18 @@ int main(void) {
     assert(terminal_session_close(owner1, session1) == 0);
     assert(process_get_info(child1, &info) == -1);
 
-    for (uint32_t i = 0U; i < PTY_MAX; i++)
-        assert(pty_create(owner1, owner2, 80U, 25U, &occupied[i]) == 0);
+    for (uint32_t i = 0U; i < 12U; i++)
+        assert(terminal_session_open(owner1, program, sizeof(program), 0U, 80U, 25U,
+            &occupied[i], &children[i]) == 0);
+    assert(terminal_session_close_owner(owner1) == 0);
+    for (uint32_t i = 0U; i < 12U; i++)
+        assert(process_get_info(children[i], &info) == -1);
     uint32_t failed_child = next_pid;
+    pmm_fail_after = 1;
     assert(terminal_session_open(owner1, program, sizeof(program), 0U, 80U, 25U,
         &unused, &child1) == -1);
+    pmm_fail_after = -1;
     assert(process_get_info(failed_child, &info) == -1);
-    for (uint32_t i = 0U; i < PTY_MAX; i++) {
-        assert(pty_close(occupied[i], owner1) == 0);
-        assert(pty_close(occupied[i], owner2) == 0);
-    }
 
     TerminalSessionRequest request = {0U, 0U, 80U, 25U, "/APPS/SHELL.APP"};
     TerminalSessionRequest child_request = {0};
@@ -143,5 +146,6 @@ int main(void) {
     fail_copy_to_at = 0;
     assert(process_kill(owner1) == 0);
     assert(process_kill(owner2) == 0);
+    assert(pmm_live_allocations == 0U);
     return 0;
 }

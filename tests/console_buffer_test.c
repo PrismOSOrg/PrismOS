@@ -138,6 +138,37 @@ static void check_blending_rgb565(void) {
     assert(framebuffer[0] == 0x841FU);
 }
 
+static void check_blit(uint8_t bpp) {
+    uint8_t framebuffer[16U * 8U * 4U] = {0};
+    uint32_t image[4] = {0xFF123456U, 0x00ABCDEFU, 0x00010203U, 0x00FEDCBAU};
+    FramebufferInfo info = {(uintptr_t)framebuffer, 8U, 16U, 8U * bpp, bpp,
+        16U, 8U, 8U, 8U, 0U, 8U};
+    console_init(&info);
+    console_set_cursor_visible(0);
+    console_blit_rgb(image, 2U, 2U);
+    assert(framebuffer[0] == 0x56U && framebuffer[1] == 0x34U && framebuffer[2] == 0x12U);
+    assert(framebuffer[bpp] == 0xEFU && framebuffer[bpp + 1U] == 0xCDU);
+    assert(framebuffer[8U * bpp] == 0x03U && framebuffer[8U * bpp + 2U] == 0x01U);
+    if (bpp == 4U) assert(framebuffer[3] == 0U);
+    console_set_rgb_clip(1U, 0U, 1U, 1U);
+    image[0] = image[1] = 0xFFFFFFFFU;
+    console_blit_rgb(image, 2U, 2U);
+    console_reset_rgb_clip();
+    assert(framebuffer[0] == 0x56U && framebuffer[bpp] == 0xFFU);
+}
+
+static void check_blit_rgb565(void) {
+    uint16_t framebuffer[8U * 16U] = {0};
+    uint32_t pixels[] = {0xFF0000U, 0x00FF00U, 0x0000FFU};
+    FramebufferInfo info = {(uintptr_t)framebuffer, 8U, 16U, 16U, 2U,
+        11U, 5U, 5U, 6U, 0U, 5U};
+    console_init(&info);
+    console_set_cursor_visible(0);
+    console_blit_rgb(pixels, 3U, 1U);
+    assert(framebuffer[0] == 0xF800U && framebuffer[1] == 0x07E0U
+        && framebuffer[2] == 0x001FU);
+}
+
 static void check_rounded_rect(void) {
     uint32_t framebuffer[20U * 16U];
     uint32_t corner_reference;
@@ -188,6 +219,9 @@ int main(void) {
     check_blending(3U);
     check_blending(4U);
     check_blending_rgb565();
+    check_blit(3U);
+    check_blit(4U);
+    check_blit_rgb565();
     check_rounded_rect();
     return 0;
 }

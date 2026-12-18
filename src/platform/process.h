@@ -10,7 +10,6 @@
 #define PROCESS_HEAP_ADDRESS 0x40200000U
 #define PROCESS_HEAP_MAX_PAGES 256U
 #define PROCESS_HEAP_SYSCALL_NUMBER 6U
-#define PROCESS_MAX 12U
 #define PROCESS_PID_LIMIT 0x80000000U /* Upper half is reserved for non-process desktop tasks. */
 
 typedef enum {

@@ -3,7 +3,6 @@
 
 #include "apps/gui_protocol.h"
 
-#define APP_GUI_SLOTS 4U
 #define APP_GUI_WIDGETS 10U
 #define APP_GUI_EVENTS 16U
 
